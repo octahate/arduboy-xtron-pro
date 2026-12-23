@@ -1,0 +1,3 @@
+UF2 Bootloader v1.0.3 W
+Model: Ovobot Ltd. / Ovobot Xtron
+Board-ID: STM32F4xx-Arcade-Generic

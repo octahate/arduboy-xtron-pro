@@ -1,0 +1,36 @@
+diff --git a/asm/CortexContextSwitch.s b/asm/CortexContextSwitch.s
+index 65c0564..533c725 100755
+--- a/asm/CortexContextSwitch.s
++++ b/asm/CortexContextSwitch.s
+@@ -38,6 +38,7 @@
+ @ R2 Contains a pointer to the TCB of the fibre being scheduled in.
+ @ R3 Contains a pointer to the base of the stack of the fibre being scheduled in.
+ 
++    .thumb_func
+ swap_context:
+ 
+     @ Write our core registers into the TCB
+@@ -153,6 +154,7 @@ restore_stack_complete:
+ @ R0 Contains a pointer to the TCB of the fibre to snapshot
+ @ R1 Contains a pointer to the base of the stack of the fibre being snapshotted
+ 
++    .thumb_func
+ save_context:
+ 
+     @ Write our core registers into the TCB
+@@ -214,6 +216,7 @@ store_stack1:
+ 
+ 
+ @ R0 Contains a pointer to the TCB of the fiber to snapshot
++    .thumb_func
+ save_register_context:
+ 
+     @ Write our core registers into the TCB
+@@ -255,6 +258,7 @@ save_register_context:
+     BX      LR
+ 
+ 
++    .thumb_func
+ restore_register_context:
+ 
+     @

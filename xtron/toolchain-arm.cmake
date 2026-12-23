@@ -1,0 +1,33 @@
+set(CMAKE_SYSTEM_NAME Generic)
+set(CMAKE_SYSTEM_PROCESSOR arm)
+
+set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+
+# Prefer full Arm GNU Toolchain (includes newlib) over bare Homebrew arm-none-eabi-gcc
+set(_tc_prefix "")
+file(GLOB _arm_versions "/Applications/ArmGNUToolchain/*")
+foreach(_ver ${_arm_versions})
+    if(EXISTS "${_ver}/arm-none-eabi/bin/arm-none-eabi-gcc")
+        set(_tc_prefix "${_ver}/arm-none-eabi/bin/")
+        break()
+    endif()
+endforeach()
+if(_tc_prefix STREQUAL "")
+    file(GLOB _pio_dirs "$ENV{HOME}/.platformio/packages/toolchain-gccarmnoneeabi*")
+    foreach(_dir ${_pio_dirs})
+        if(EXISTS "${_dir}/bin/arm-none-eabi-gcc")
+            set(_tc_prefix "${_dir}/bin/")
+            break()
+        endif()
+    endforeach()
+endif()
+
+set(CMAKE_C_COMPILER   "${_tc_prefix}arm-none-eabi-gcc")
+set(CMAKE_CXX_COMPILER "${_tc_prefix}arm-none-eabi-g++")
+set(CMAKE_ASM_COMPILER "${_tc_prefix}arm-none-eabi-gcc")
+set(CMAKE_OBJCOPY      "${_tc_prefix}arm-none-eabi-objcopy")
+set(CMAKE_SIZE         "${_tc_prefix}arm-none-eabi-size")
+
+set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
+set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)

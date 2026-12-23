@@ -1,0 +1,22 @@
+diff --git a/inc/driver-models/LowLevelTimer.h b/inc/driver-models/LowLevelTimer.h
+index e62e17f..608d05f 100644
+--- a/inc/driver-models/LowLevelTimer.h
++++ b/inc/driver-models/LowLevelTimer.h
+@@ -140,7 +140,7 @@ class LowLevelTimer : public CodalComponent
+      *
+      * @param channel the channel to clear
+      **/
+-    virtual int clearCompare(uint8_t channel);
++    virtual int clearCompare(uint8_t channel) = 0;
+ 
+     /**
+      * Returns the counter value of the underlying hardware.
+@@ -152,7 +152,7 @@ class LowLevelTimer : public CodalComponent
+      *
+      * @param speedKHz the speed of the timer in KHz.
+      **/
+-    virtual int setClockSpeed(uint32_t speedKHz);
++    virtual int setClockSpeed(uint32_t speedKHz) = 0;
+ 
+     /**
+      * Sets the resolution of the timer counter.

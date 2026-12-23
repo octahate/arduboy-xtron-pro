@@ -1,0 +1,9 @@
+[submodule "third_party/codal-core"]
+	path = third_party/codal-core
+	url = https://github.com/lancaster-university/codal-core.git
+[submodule "third_party/codal-stm32"]
+	path = third_party/codal-stm32
+	url = https://github.com/lancaster-university/codal-stm32.git
+[submodule "third_party/codal-xtron"]
+	path = third_party/codal-xtron
+	url = https://github.com/Ovobot/codal-xtron.git

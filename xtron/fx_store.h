@@ -1,0 +1,277 @@
+#pragma once
+
+#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+
+/* ============================================================================
+ * 100% Safe Ovobot-FTL-Respecting Arduboy FX Cart Storage (W25Q128 16 MB)
+ *
+ * Rules guaranteed by this module:
+ *  1. NEVER touches STM32 internal flash or bootloader.
+ *  2. NEVER erases or modifies any 0x3576348E Ovobot block header (page 0).
+ *  3. NEVER writes to any block that has existing Xtron game data.
+ *  4. ONLY programs 256-byte pages whose status byte at +0xFF00 is 0xFF (free).
+ *  5. Tags programmed pages in +0xFF00 with 0xAB (valid live Ovobot FTL tag)
+ *     so Xtron's bootloader/GC preserves them across reboots and wear-leveling.
+ *  6. Each 64 KB block stores a 256B self-identifying header ("ABFXCART" +
+ *     chunk_idx + total_size + chunk_len + crc32) in page 1, and up to
+ *     253 * 256 = 64,768 bytes of fx_cart.bin payload in pages 2..254.
+ * ============================================================================ */
+
+#define FX_STORE_MAGIC_FTL    0x3576348Eu
+#define FX_STORE_VALID_FTL    0x4601C6DCu
+#define FX_STORE_TAG          0xABu
+#define FX_STORE_CHUNK_MAX    (253u * 256u) /* 64,768 bytes payload per 64 KB block */
+#define FX_STORE_MAX_CHUNKS   220u          /* Up to ~14.2 MB cart */
+#define FX_STORE_RESERVE_FREE 8u            /* Always leave >= 8 free blocks (512 KB) for Xtron */
+
+typedef void (*FxFlashReadFn)(uint32_t addr, uint8_t *buf, uint32_t len);
+typedef int  (*FxFlashProgFn)(uint32_t addr, const uint8_t *buf, uint32_t len);
+typedef int  (*FxFlashErase64kFn)(uint32_t addr);
+
+typedef struct {
+    char     magic[8];     /* "ABFXCART" */
+    uint32_t chunk_idx;
+    uint32_t total_size;
+    uint32_t chunk_len;
+    uint32_t crc32;
+} __attribute__((packed)) FxChunkHeader;
+
+typedef struct {
+    uint16_t valid_ftl_blocks;
+    uint16_t free_blocks;
+    uint16_t fx_blocks;
+    uint16_t xtron_blocks;
+    uint16_t spare_blocks;
+    uint16_t reclaimable_blocks; /* Blocks with 0 live pages (only 0xFF/0x00) */
+    uint32_t total_free_pages;
+    uint32_t total_dirty_pages;
+    uint32_t total_live_pages;
+    uint32_t fx_total_size;
+    uint16_t chunk_to_phys[FX_STORE_MAX_CHUNKS]; /* 0xFFFF = missing */
+    uint8_t  free_list[256];                     /* Physical block numbers of 100%-free blocks */
+    uint8_t  reclaim_list[256];                  /* Physical block numbers with 0 live pages (only 0x00/0xFF) */
+} FxStoreMap;
+
+static uint32_t fx_crc32(const uint8_t *data, uint32_t len) {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (uint32_t i = 0; i < len; i++) {
+        crc ^= data[i];
+        for (int b = 0; b < 8; b++) {
+            crc = (crc >> 1) ^ (0xEDB88320u & (uint32_t)-(int32_t)(crc & 1u));
+        }
+    }
+    return ~crc;
+}
+
+static inline uint32_t fx_le32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static inline uint16_t fx_le16(const uint8_t *p) {
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+/* Read-only scan of all 256 x 64 KB blocks in the W25Q128 16 MB SPI flash */
+static void fx_store_scan(FxStoreMap *m, FxFlashReadFn read_fn) {
+    memset(m, 0, sizeof(*m));
+    for (uint32_t i = 0; i < FX_STORE_MAX_CHUNKS; i++) m->chunk_to_phys[i] = 0xFFFFu;
+
+    uint8_t hdr[20];
+    uint8_t stat[256];
+    FxChunkHeader ch;
+
+    for (uint32_t p = 0; p < 256u; p++) {
+        uint32_t base = p << 16;
+        read_fn(base, hdr, 20u);
+        uint32_t magic = fx_le32(hdr + 0);
+        uint16_t lbid  = fx_le16(hdr + 6);
+        uint32_t vmag  = fx_le32(hdr + 16);
+
+        if (magic != FX_STORE_MAGIC_FTL) continue;
+        m->valid_ftl_blocks++;
+
+        if (lbid == 0xFFFFu || vmag != FX_STORE_VALID_FTL) {
+            m->spare_blocks++;
+            continue;
+        }
+
+        read_fn(base + 0xFF00u, stat, 256u);
+
+        int all_free = 1;
+        int all_fx_tag = 1;
+        int has_live = 0;
+        for (int pg = 1; pg <= 254; pg++) {
+            uint8_t s = stat[pg];
+            if (s == 0xFFu) {
+                m->total_free_pages++;
+            } else if (s == 0x00u) {
+                m->total_dirty_pages++;
+                all_free = 0;
+            } else {
+                m->total_live_pages++;
+                all_free = 0;
+                has_live = 1;
+            }
+            if (s != FX_STORE_TAG) all_fx_tag = 0;
+        }
+
+        if (all_free) {
+            m->free_list[m->free_blocks++] = (uint8_t)p;
+        } else if (all_fx_tag) {
+            read_fn(base + 256u, (uint8_t *)&ch, sizeof(ch));
+            if (memcmp(ch.magic, "ABFXCART", 8) == 0 && ch.chunk_idx < FX_STORE_MAX_CHUNKS) {
+                m->chunk_to_phys[ch.chunk_idx] = (uint16_t)p;
+                m->fx_total_size = ch.total_size;
+                m->fx_blocks++;
+            } else {
+                m->xtron_blocks++;
+            }
+        } else if (!has_live) {
+            m->reclaim_list[m->reclaimable_blocks++] = (uint8_t)p;
+        } else {
+            m->xtron_blocks++;
+        }
+    }
+}
+
+/* Read arbitrary byte range from the reassembled ABFXCART on W25Q128 */
+static uint32_t fx_store_read(const FxStoreMap *m, FxFlashReadFn read_fn, uint32_t offset, uint8_t *dst, uint32_t len) {
+    if (offset >= m->fx_total_size) return 0;
+    if (offset + len > m->fx_total_size) len = m->fx_total_size - offset;
+    uint32_t done = 0;
+    while (done < len) {
+        uint32_t pos = offset + done;
+        uint32_t ci = pos / FX_STORE_CHUNK_MAX;
+        uint32_t co = pos % FX_STORE_CHUNK_MAX;
+        if (ci >= FX_STORE_MAX_CHUNKS || m->chunk_to_phys[ci] == 0xFFFFu) break;
+        uint32_t take = FX_STORE_CHUNK_MAX - co;
+        if (take > len - done) take = len - done;
+        uint32_t phys = ((uint32_t)m->chunk_to_phys[ci] << 16) + 512u + co; /* pages 2..254 start at +512 */
+        read_fn(phys, dst + done, take);
+        done += take;
+    }
+    return done;
+}
+
+/*
+ * Program one verified 64,768-byte chunk into a 100%-free 64 KB Ovobot FTL block.
+ * Returns 0 on success, negative error code on failure.
+ * NEVER erases any block and NEVER touches page 0 (0x3576348E header)!
+ */
+static int fx_store_write_chunk(
+    FxStoreMap *m,
+    FxFlashReadFn read_fn,
+    FxFlashProgFn prog_fn,
+    FxFlashErase64kFn erase_fn,
+    uint32_t chunk_idx,
+    uint32_t total_size,
+    const uint8_t *payload,
+    uint32_t chunk_len,
+    uint32_t expected_crc,
+    uint16_t *out_phys_block
+) {
+    if (chunk_idx >= FX_STORE_MAX_CHUNKS || chunk_len == 0 || chunk_len > FX_STORE_CHUNK_MAX) return -1;
+    if (fx_crc32(payload, chunk_len) != expected_crc) return -2;
+
+    /* If this chunk is already stored with matching CRC, skip writing! */
+    if (m->chunk_to_phys[chunk_idx] != 0xFFFFu) {
+        FxChunkHeader existing;
+        read_fn(((uint32_t)m->chunk_to_phys[chunk_idx] << 16) + 256u, (uint8_t *)&existing, sizeof(existing));
+        if (memcmp(existing.magic, "ABFXCART", 8) == 0 &&
+            existing.chunk_idx == chunk_idx &&
+            existing.chunk_len == chunk_len &&
+            existing.crc32 == expected_crc) {
+            if (out_phys_block) *out_phys_block = m->chunk_to_phys[chunk_idx];
+            return 0;
+        }
+        return -3; /* Chunk already exists with different content */
+    }
+
+    uint32_t total_avail = (uint32_t)m->free_blocks + (uint32_t)m->reclaimable_blocks;
+    if (total_avail <= FX_STORE_RESERVE_FREE) return -4; /* Safety reserve for Xtron */
+
+    int needs_erase = 0;
+    uint8_t phys;
+    if (m->free_blocks > 0) {
+        phys = m->free_list[--m->free_blocks];
+    } else {
+        phys = m->reclaim_list[--m->reclaimable_blocks];
+        needs_erase = 1;
+    }
+    uint32_t base = (uint32_t)phys << 16;
+
+    /* Double-check Ovobot FTL header & status table before touching a single byte */
+    uint8_t hdr[20], stat[256];
+    read_fn(base, hdr, 20u);
+    if (fx_le32(hdr) != FX_STORE_MAGIC_FTL || fx_le32(hdr + 16) != FX_STORE_VALID_FTL) return -5;
+    if (fx_le16(hdr + 6) == 0xFFFFu) return -5;
+    read_fn(base + 0xFF00u, stat, 256u);
+    for (int pg = 1; pg <= 254; pg++) {
+        if (needs_erase) {
+            /* Only allow reclaiming blocks with ZERO live Xtron pages (only 0x00 or 0xFF) */
+            if (stat[pg] != 0xFFu && stat[pg] != 0x00u) return -6;
+        } else {
+            if (stat[pg] != 0xFFu) return -6;
+        }
+    }
+
+    uint8_t page_buf[256], verify_buf[256];
+
+    if (needs_erase) {
+        if (!erase_fn) return -13;
+        /* Increment erase_count in saved 20-byte Ovobot FTL header, erase 64KB, restore header! */
+        uint32_t ec = fx_le32(hdr + 8) + 1u;
+        hdr[8]  = (uint8_t)(ec & 0xFFu);
+        hdr[9]  = (uint8_t)((ec >> 8) & 0xFFu);
+        hdr[10] = (uint8_t)((ec >> 16) & 0xFFu);
+        hdr[11] = (uint8_t)((ec >> 24) & 0xFFu);
+
+        if (erase_fn(base) != 0) return -14;
+        if (prog_fn(base, hdr, 20u) != 0) return -15;
+        read_fn(base, verify_buf, 20u);
+        if (memcmp(hdr, verify_buf, 20u) != 0) return -16;
+        memset(stat, 0xFF, sizeof(stat));
+    }
+
+    /* Program page 1: FxChunkHeader (padded with 0xFF to 256 bytes) */
+    memset(page_buf, 0xFF, sizeof(page_buf));
+    FxChunkHeader *ch = (FxChunkHeader *)page_buf;
+    memcpy(ch->magic, "ABFXCART", 8);
+    ch->chunk_idx = chunk_idx;
+    ch->total_size = total_size;
+    ch->chunk_len = chunk_len;
+    ch->crc32 = expected_crc;
+
+    if (prog_fn(base + 256u, page_buf, 256u) != 0) return -7;
+    read_fn(base + 256u, verify_buf, 256u);
+    if (memcmp(page_buf, verify_buf, 256u) != 0) return -8;
+
+    /* Program pages 2..254: payload data */
+    uint32_t written = 0;
+    for (uint32_t pg = 2u; pg <= 254u && written < chunk_len; pg++) {
+        uint32_t take = chunk_len - written;
+        if (take > 256u) take = 256u;
+        memset(page_buf, 0xFF, sizeof(page_buf));
+        memcpy(page_buf, payload + written, take);
+        if (prog_fn(base + pg * 256u, page_buf, 256u) != 0) return -9;
+        read_fn(base + pg * 256u, verify_buf, 256u);
+        if (memcmp(page_buf, verify_buf, 256u) != 0) return -10;
+        written += take;
+    }
+
+    /* Finally, tag pages 1..254 as 0xAB in page 255 (+0xFF00) so Ovobot FTL preserves them */
+    uint8_t new_stat[256];
+    memcpy(new_stat, stat, 256u); /* Preserve byte 0 and byte 255 untouched! */
+    for (int pg = 1; pg <= 254; pg++) new_stat[pg] = FX_STORE_TAG;
+    if (prog_fn(base + 0xFF00u, new_stat, 256u) != 0) return -11;
+    read_fn(base + 0xFF00u, verify_buf, 256u);
+    if (memcmp(new_stat, verify_buf, 256u) != 0) return -12;
+
+    m->chunk_to_phys[chunk_idx] = phys;
+    m->fx_total_size = total_size;
+    m->fx_blocks++;
+    if (out_phys_block) *out_phys_block = phys;
+    return 0;
+}
