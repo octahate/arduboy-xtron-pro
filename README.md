@@ -14,7 +14,7 @@ Native **Arduboy / Arduboy FX** emulator for the **Ovobot Xtron Pro** (STM32F412
 - **Display, Audio & Hardware Polish:**
   - Async **DMA2 Stream 3 (`SPI1_TX`)** LCD blitting for 1× pixel-perfect (`128×64`) mode + exact **4:5 sharp-area pixel-art scaling** (`160×80` `SCALE FULL`).
   - **42 MHz W25Q128 Fast Read (`0x0B`)** + 32-slot (8 KB) FX page cache.
-  - Ultra-gentle narrow-pulse 4 MHz PWM audio (`OFF` / `LOW` / `MED` / `HIGH`), 5-level PWM screen brightness (`10`–`100%`), front LEDs off during gameplay, and physical Arduboy A/B button mapping.
+  - Ultra-gentle narrow-pulse 4 MHz PWM audio (`OFF` / `LOW` / `MED` / `HIGH`), 5-level PWM screen brightness (`10`–`100%`), front LEDs off during gameplay (with automatic STM32 `VREFINT` low-battery red LED warning blink when `VDD < 3.22 V`), and toggleable A/B button swap.
 
 ## Quick Install (Pre-Built)
 

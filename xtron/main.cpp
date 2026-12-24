@@ -110,6 +110,59 @@ static int g_scale_full = 0;
 /* Button mapping: 1 = swap A/B (default, matches physical Arduboy layout), 0 = native */
 static int g_swap_ab   = 1;
 
+/* ============================================================================
+ * STM32F412 Internal VREFINT (ADC1_IN17) Low-Battery Monitor
+ * - While LiPo > ~3.5 V, the 3.3 V regulator keeps VDDA flat at ~3.30 V.
+ * - In the final ~5-10% (< ~3.4 V), VDDA sags below 3.22 V -> gentle red blink!
+ * ============================================================================ */
+static uint32_t g_vdda_mv      = 3300u;
+static uint8_t  g_low_batt     = 0;
+static uint8_t  g_low_batt_cnt = 0;
+static uint32_t g_batt_last_ms = 0;
+
+static void batt_init() {
+    __HAL_RCC_ADC1_CLK_ENABLE();
+    ADC->CCR = ADC_CCR_TSVREFE | ADC_CCR_ADCPRE_0; /* PCLK2/4 = 21 MHz, enable VREFINT */
+    ADC1->CR1 = 0;                                  /* 12-bit resolution */
+    ADC1->SMPR1 = (7u << 21);                       /* CH17 = 480 cycles (~22.8 us > 10 us min) */
+    ADC1->SQR1 = 0;                                 /* 1 conversion in sequence */
+    ADC1->SQR3 = 17u;                               /* Channel 17 = VREFINT */
+    ADC1->CR2 = ADC_CR2_ADON;                       /* Power on ADC1 */
+}
+
+static uint32_t batt_read_vdda_mv() {
+    uint32_t sum = 0;
+    for (int i = 0; i < 4; i++) {
+        ADC1->SR &= ~ADC_SR_EOC;
+        ADC1->CR2 |= ADC_CR2_SWSTART;
+        uint32_t guard = 20000u;
+        while (!(ADC1->SR & ADC_SR_EOC) && --guard) {}
+        sum += (uint32_t)(ADC1->DR & 0x0FFFu);
+    }
+    uint32_t avg = sum >> 2;
+    if (avg < 500u) return 3300u;
+    /* STM32F412 factory VREFINT calibration @ 3.300 V (address 0x1FFF7A2A) */
+    uint16_t cal = *(const volatile uint16_t *)0x1FFF7A2Au;
+    if (cal < 1000u || cal > 2000u) cal = 1502u; /* Fallback: nominal 1.21 V */
+    return (3300u * (uint32_t)cal) / avg;
+}
+
+static void batt_update_led(uint32_t now) {
+    if (now - g_batt_last_ms >= 2000u) {
+        g_batt_last_ms = now;
+        g_vdda_mv = batt_read_vdda_mv();
+        if (g_vdda_mv > 1800u && g_vdda_mv < 3220u) {
+            if (g_low_batt_cnt < 3u) g_low_batt_cnt++;
+            if (g_low_batt_cnt >= 3u) g_low_batt = 1;
+        } else if (g_vdda_mv >= 3250u) {
+            g_low_batt_cnt = 0;
+            g_low_batt = 0;
+        }
+    }
+    gpio_write(PIN_LEDB, 0);
+    gpio_write(PIN_LEDR, (g_low_batt && ((now % 2000u) < 120u)) ? 1 : 0);
+}
+
 /* Direct TIM4_CH4 (PB9, AF2) 1 kHz flicker-free PWM backlight controller */
 static void backlight_set_level(int lvl) {
     static const uint16_t BL_DUTY[5] = { 100u, 250u, 500u, 750u, 1000u };
@@ -1479,8 +1532,9 @@ static uint32_t run_launcher_menu(int pad_x, int pad_y, uint32_t initial_sel) {
             continue;
         }
 
-        /* Keep LEDs off in launcher */
+        /* Keep LEDs off in launcher, except gentle low-battery red blink */
         (void)blink;
+        batt_update_led(HAL_GetTick());
 
         if (ui_dirty) {
             ui_dirty = 0;
@@ -1640,6 +1694,7 @@ int main() {
     gpio_init_in_pullup(PIN_MENU);
 
     gpio_init_out(PIN_FLASH_CS, 1); /* Deselect external SPI flash before touching SPI1/LCD */
+    batt_init();
     audio_init();
     lcd_init();
 
@@ -1724,12 +1779,11 @@ int main() {
                 blt_ms_acc += (HAL_GetTick() - tc1);
             }
 
-            /* Keep eye-piercing front LEDs off during gameplay */
-            gpio_write(PIN_LEDR, 0);
-            gpio_write(PIN_LEDB, 0);
+            uint32_t now = HAL_GetTick();
+            /* Front LEDs off during gameplay, except gentle low-battery red blink (< 3.22 V) */
+            batt_update_led(now);
 
             fps_cnt++;
-            uint32_t now = HAL_GetTick();
             if (now - fps_t0 >= 1000u) {
                 uint32_t avg_c = fps_cnt ? (cpu_ms_acc / fps_cnt) : 0u;
                 uint32_t avg_b = fps_cnt ? (blt_ms_acc / fps_cnt) : 0u;
