@@ -76,9 +76,11 @@ def write_all(fd: int, data: bytes) -> None:
         _, w, _ = select.select([], [fd], [], 2.0)
         if not w:
             raise TimeoutError("Timed out writing to USB CDC")
-        n = os.write(fd, view[sent : sent + 1024])
+        # Write <= 63 bytes + drain so macOS AppleUSBCDC never emits a 0-byte ZLP
+        n = os.write(fd, view[sent : sent + 63])
         if n > 0:
             sent += n
+            termios.tcdrain(fd)
 
 
 def query_info(fd: int) -> dict:
@@ -146,6 +148,11 @@ def main() -> None:
                 f"ABORT: Not enough free blocks ({info['free_blocks']} free, need {needed_chunks} + 8 reserve).\n"
                 "Delete a few unused games on the Xtron Pro first, then retry."
             )
+
+        cart_crc = zlib.crc32(cart) & 0xFFFFFFFF
+        print(f"  Cart CRC32 hash : {cart_crc:08X}")
+        if info["fx_blocks"] == needed_chunks and info["fx_total_size"] == len(cart):
+            print("  Existing FX cart matches size & block count — checking chunk hashes (identical chunks skipped, nothing deleted)...")
 
         print(f"\nUploading {cart_path.name} ({needed_chunks} chunks)...")
         t0 = time.monotonic()
