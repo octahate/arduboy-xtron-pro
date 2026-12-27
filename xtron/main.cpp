@@ -1806,6 +1806,8 @@ int main() {
         uint32_t blt_ms_acc = 0;
         uint32_t t0_prev = 0;
         uint32_t menu_hold_t0 = 0;
+        uint32_t last_ee_writes = 0;
+        uint32_t ee_dirty_t0 = 0;
 
         while (1) {
             /* Long-press (~600ms) either touch button ('<' or 'III') to open Pause/Settings menu */
@@ -1816,8 +1818,16 @@ int main() {
                     menu_hold_t0 = 0;
                     lcd_dma_wait();
                     audio_stop();
+                    /* Flush any pending EEPROM writes on Pause so even power-off keeps saves */
+                    if (ee_dirty_t0 != 0 && memcmp(g_orig_eeprom, cpu.eeprom, sizeof(g_orig_eeprom)) != 0) {
+                        if (fx_save_write_eeprom(&g_fx_map, ext_flash_read_raw, ext_flash_prog_page,
+                                                 ext_flash_erase_64k, ge->prog_page, cpu.eeprom, NULL) == 0) {
+                            memcpy(g_orig_eeprom, cpu.eeprom, sizeof(g_orig_eeprom));
+                            ee_dirty_t0 = 0;
+                        }
+                    }
                     if (run_settings_menu(pad_x, pad_y, 1)) {
-                        /* Persist 1 KB EEPROM save to SPI flash only if modified by the game */
+                        /* Persist 1 KB EEPROM save to SPI flash only if modified (compacts if full) */
                         if (memcmp(g_orig_eeprom, cpu.eeprom, sizeof(g_orig_eeprom)) != 0) {
                             fx_save_write_eeprom(&g_fx_map, ext_flash_read_raw, ext_flash_prog_page,
                                                  ext_flash_erase_64k, ge->prog_page, cpu.eeprom,
@@ -1861,6 +1871,21 @@ int main() {
             uint32_t now = HAL_GetTick();
             /* Front LEDs off during gameplay, except gentle low-battery red blink (< 3.22 V) */
             batt_update_led(now);
+
+            /* Auto-save EEPROM 2s after the game finishes writing (safe even if powered off!) */
+            if (cpu.eeprom_write_count != last_ee_writes) {
+                last_ee_writes = cpu.eeprom_write_count;
+                ee_dirty_t0 = now ? now : 1u;
+            } else if (ee_dirty_t0 != 0 && (now - ee_dirty_t0 >= 2000u)) {
+                ee_dirty_t0 = 0;
+                if (memcmp(g_orig_eeprom, cpu.eeprom, sizeof(g_orig_eeprom)) != 0) {
+                    lcd_dma_wait();
+                    if (fx_save_write_eeprom(&g_fx_map, ext_flash_read_raw, ext_flash_prog_page,
+                                             ext_flash_erase_64k, ge->prog_page, cpu.eeprom, NULL) == 0) {
+                        memcpy(g_orig_eeprom, cpu.eeprom, sizeof(g_orig_eeprom));
+                    }
+                }
+            }
 
             fps_cnt++;
             if (now - fps_t0 >= 1000u) {

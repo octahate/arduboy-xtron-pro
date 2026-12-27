@@ -537,6 +537,7 @@ void arduboy_mem_write(ArduboyCPU *cpu, uint16_t addr, uint8_t val) {
             }
             if (val & 0x02u) { /* EEPE: Write */
                 cpu->eeprom[eea & (AVR_EEPROM_SIZE - 1u)] = cpu->mem[REG_EEDR];
+                cpu->eeprom_write_count++;
                 cpu->mem[REG_EECR] &= (uint8_t)~0x06u;
             }
             break;

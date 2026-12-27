@@ -95,6 +95,7 @@ struct ArduboyCPU {
 
     /* Peripherals */
     uint8_t eeprom[AVR_EEPROM_SIZE];
+    uint32_t eeprom_write_count; /* Incremented on every EEPE write for debounced auto-save */
     uint8_t fb[SSD1306_FB_SIZE];
     uint8_t fb_display[SSD1306_FB_SIZE]; /* Complete tear-free latched frame */
     uint8_t fb_dirty;
