@@ -21,18 +21,27 @@ Native **Arduboy / Arduboy FX** emulator for the **Ovobot Xtron Pro** (STM32F412
 1. **Flash the emulator firmware:**
    - Connect your Xtron Pro via USB in bootloader mode (shows up as a USB drive).
    - Copy **`release/arduboy_xtron.uf2`** onto the Xtron Pro USB drive.
-2. **Upload the 381-game Arduboy FX cart (`roms/fx_cart.bin`):**
-   - On the Xtron Pro, press **MENU** → select **USB UPLOAD**.
-   - Keep the Xtron Pro plugged in and run the uploader from your Mac or Linux terminal (no external Python packages needed):
+2. **Install games onto the Xtron Pro (choose either option):**
+   - On the Xtron Pro, press **`III` (MENU)** → select **`USB UPLOAD`**.
+   - **Recommended — Per-Game Manager & Curated Top-30 (~2.5 MB, saves ~7.3 MB of flash!):**
      ```bash
-     # Optional safety check (read-only):
-     python3 tools/upload_fx_cart.py --dry-run
+     # Install the Top-30 community-rated Arduboy classics (and reclaim old 9.7 MB cart if present):
+     python3 tools/manage_games.py install-top30 --clear-cart
 
-     # Upload roms/fx_cart.bin to unused blocks on the Xtron Pro's 16 MB SPI flash:
+     # Manage individual games anytime:
+     python3 tools/manage_games.py list
+     python3 tools/manage_games.py catalog castle
+     python3 tools/manage_games.py add "Castle Boy"
+     python3 tools/manage_games.py delete "Chrome Dino"
+     ```
+     *(You can also delete a standalone game right on the Xtron Pro by long-pressing `<` on its game card!)*
+   - **Or install the full 381-game Arduboy FX cart (~9.7 MB):**
+     ```bash
+     python3 tools/upload_fx_cart.py --dry-run
      python3 tools/upload_fx_cart.py
      ```
      *(On Linux, prefix with `sudo` if `/dev/ttyACM0` requires root permissions.)*
-   - Press **MENU** on the Xtron Pro when finished — all 19 categories and 381 games appear immediately!
+   - Press **`III` (MENU)** on the Xtron Pro when finished — your games appear immediately inside the authentic Arduboy FX category covers!
 
 ## Controls
 

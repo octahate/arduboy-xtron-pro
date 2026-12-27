@@ -25,6 +25,8 @@
 #define FX_STORE_CHUNK_MAX    (253u * 256u) /* 64,768 bytes payload per 64 KB block */
 #define FX_STORE_MAX_CHUNKS   220u          /* Up to ~14.2 MB cart */
 #define FX_STORE_RESERVE_FREE 8u            /* Always leave >= 8 free blocks (512 KB) for Xtron */
+#define FX_MAX_STANDALONE     64u           /* Up to 64 standalone ABFXGAME entries */
+#define FX_MAX_GAME_PARTS     16u           /* Up to ~1 MB per standalone FX game */
 
 typedef void (*FxFlashReadFn)(uint32_t addr, uint8_t *buf, uint32_t len);
 typedef int  (*FxFlashProgFn)(uint32_t addr, const uint8_t *buf, uint32_t len);
@@ -39,9 +41,40 @@ typedef struct {
 } __attribute__((packed)) FxChunkHeader;
 
 typedef struct {
+    char     magic[8];       /* "ABFXGAME" */
+    uint32_t game_id;        /* Unique non-zero game ID */
+    uint8_t  category;       /* 1..19 (matches FX_BUILTIN_CATS) */
+    uint8_t  part_idx;       /* 0 .. part_cnt - 1 */
+    uint8_t  part_cnt;       /* Total 64 KB blocks for this game */
+    uint8_t  reserved;
+    uint16_t prog_bytes;     /* AVR flash size (up to 32768) */
+    uint16_t orig_prog_page; /* Original FX prog_page (for EEPROM save key) */
+    uint32_t data_bytes;     /* Optional FX data size in bytes */
+    uint32_t fx_orig_base;   /* Original data_page * 256 (for zero-patch FX reads) */
+    uint32_t payload_len;    /* Payload bytes in THIS block (<= 64768) */
+    uint32_t crc32;          /* CRC32 of this block's payload */
+    char     title[24];      /* Null-terminated title */
+} __attribute__((packed)) FxGamePartHeader;
+
+typedef struct {
+    uint32_t game_id;
+    uint8_t  category;
+    uint8_t  part_cnt;
+    uint8_t  parts_found;
+    uint8_t  reserved;
+    uint16_t prog_bytes;
+    uint16_t orig_prog_page;
+    uint32_t data_bytes;
+    uint32_t fx_orig_base;
+    uint8_t  parts[FX_MAX_GAME_PARTS]; /* Physical block numbers (0xFF = missing) */
+    char     title[24];
+} FxStandaloneGame;
+
+typedef struct {
     uint16_t valid_ftl_blocks;
     uint16_t free_blocks;
     uint16_t fx_blocks;
+    uint16_t game_blocks;
     uint16_t xtron_blocks;
     uint16_t spare_blocks;
     uint16_t reclaimable_blocks; /* Blocks with 0 live pages (only 0xFF/0x00) */
@@ -54,6 +87,8 @@ typedef struct {
     uint8_t  reclaim_list[256];                  /* Physical block numbers with 0 live pages (only 0x00/0xFF) */
     uint16_t save_phys;                          /* 0xFFFF = not allocated yet */
     uint16_t save_next_page;                     /* Next free page (2..255) in save_phys */
+    uint16_t game_count;
+    FxStandaloneGame games[FX_MAX_STANDALONE];
 } FxStoreMap;
 
 static uint32_t fx_crc32(const uint8_t *data, uint32_t len) {
@@ -124,12 +159,51 @@ static void fx_store_scan(FxStoreMap *m, FxFlashReadFn read_fn) {
         if (all_free) {
             m->free_list[m->free_blocks++] = (uint8_t)p;
         } else if (stat[1] == FX_STORE_TAG) {
-            read_fn(base + 256u, (uint8_t *)&ch, sizeof(ch));
-            if (all_fx_tag && memcmp(ch.magic, "ABFXCART", 8) == 0 && ch.chunk_idx < FX_STORE_MAX_CHUNKS) {
-                m->chunk_to_phys[ch.chunk_idx] = (uint16_t)p;
-                m->fx_total_size = ch.total_size;
-                m->fx_blocks++;
-            } else if (memcmp(ch.magic, "ABFXSAVE", 8) == 0) {
+            uint8_t p1[64];
+            read_fn(base + 256u, p1, sizeof(p1));
+            if (all_fx_tag && memcmp(p1, "ABFXCART", 8) == 0) {
+                memcpy(&ch, p1, sizeof(ch));
+                if (ch.chunk_idx < FX_STORE_MAX_CHUNKS) {
+                    m->chunk_to_phys[ch.chunk_idx] = (uint16_t)p;
+                    m->fx_total_size = ch.total_size;
+                    m->fx_blocks++;
+                } else {
+                    m->xtron_blocks++;
+                }
+            } else if (all_fx_tag && memcmp(p1, "ABFXGAME", 8) == 0) {
+                FxGamePartHeader gh;
+                memcpy(&gh, p1, sizeof(gh));
+                if (gh.game_id != 0 && gh.part_cnt > 0 && gh.part_cnt <= FX_MAX_GAME_PARTS &&
+                    gh.part_idx < gh.part_cnt) {
+                    int slot = -1;
+                    for (uint16_t gi = 0; gi < m->game_count; gi++) {
+                        if (m->games[gi].game_id == gh.game_id) { slot = (int)gi; break; }
+                    }
+                    if (slot < 0 && m->game_count < FX_MAX_STANDALONE) {
+                        slot = (int)m->game_count++;
+                        memset(&m->games[slot], 0, sizeof(FxStandaloneGame));
+                        memset(m->games[slot].parts, 0xFF, FX_MAX_GAME_PARTS);
+                        m->games[slot].game_id = gh.game_id;
+                        m->games[slot].category = gh.category;
+                        m->games[slot].part_cnt = gh.part_cnt;
+                        m->games[slot].prog_bytes = gh.prog_bytes;
+                        m->games[slot].orig_prog_page = gh.orig_prog_page;
+                        m->games[slot].data_bytes = gh.data_bytes;
+                        m->games[slot].fx_orig_base = gh.fx_orig_base;
+                        memcpy(m->games[slot].title, gh.title, 23);
+                        m->games[slot].title[23] = '\0';
+                    }
+                    if (slot >= 0) {
+                        if (m->games[slot].parts[gh.part_idx] == 0xFFu) {
+                            m->games[slot].parts[gh.part_idx] = (uint8_t)p;
+                            m->games[slot].parts_found++;
+                        }
+                        m->game_blocks++;
+                    }
+                } else {
+                    m->xtron_blocks++;
+                }
+            } else if (memcmp(p1, "ABFXSAVE", 8) == 0) {
                 m->save_phys = (uint16_t)p;
                 uint16_t np = 255u;
                 for (uint16_t pg = 2u; pg <= 254u; pg++) {
@@ -566,5 +640,162 @@ static int fx_save_write_eeprom(FxStoreMap *m, FxFlashReadFn read_fn,
     if (prog_fn(base + 0xFF00u, stat, 256u) != 0) return -6;
 
     m->save_next_page = (uint16_t)(pg + 5u);
+    return 0;
+}
+
+/* ============================================================================
+ * Per-Game Standalone Storage ("ABFXGAME") + Safe Block Reclamation
+ * ============================================================================ */
+
+/* Safely erase a 64 KB block ONLY if page 1 matches expected_magic, preserving page 0 FTL header */
+static int fx_store_free_block(uint8_t phys, const char expected_magic[8],
+                               FxFlashReadFn read_fn, FxFlashProgFn prog_fn,
+                               FxFlashErase64kFn erase_fn) {
+    uint32_t base = (uint32_t)phys << 16;
+    uint8_t page0[256];
+    uint8_t page1[8];
+    read_fn(base, page0, 256u);
+    read_fn(base + 256u, page1, 8u);
+    if (fx_le32(page0 + 0) != FX_STORE_MAGIC_FTL || fx_le32(page0 + 16) != FX_STORE_VALID_FTL) {
+        return -1;
+    }
+    if (memcmp(page1, expected_magic, 8) != 0) return -2;
+    if (erase_fn(base) != 0) return -3;
+    if (prog_fn(base, page0, 256u) != 0) return -4;
+    return 0;
+}
+
+/* Safely reclaim ALL ABFXCART blocks back to 100%-free Ovobot FTL blocks */
+static uint32_t fx_store_clear_cart(FxStoreMap *m, FxFlashReadFn read_fn,
+                                    FxFlashProgFn prog_fn, FxFlashErase64kFn erase_fn) {
+    uint32_t freed = 0;
+    for (uint32_t ci = 0; ci < FX_STORE_MAX_CHUNKS; ci++) {
+        uint16_t phys = m->chunk_to_phys[ci];
+        if (phys == 0xFFFFu || phys >= 256u) continue;
+        if (fx_store_free_block((uint8_t)phys, "ABFXCART", read_fn, prog_fn, erase_fn) == 0) {
+            m->chunk_to_phys[ci] = 0xFFFFu;
+            freed++;
+        }
+    }
+    fx_store_scan(m, read_fn);
+    return freed;
+}
+
+/* Safely delete one standalone ABFXGAME by game_id, freeing all its 64 KB blocks */
+static uint32_t fx_store_delete_game(FxStoreMap *m, uint32_t game_id,
+                                     FxFlashReadFn read_fn, FxFlashProgFn prog_fn,
+                                     FxFlashErase64kFn erase_fn) {
+    uint32_t freed = 0;
+    for (uint16_t gi = 0; gi < m->game_count; gi++) {
+        if (m->games[gi].game_id != game_id) continue;
+        for (uint8_t pi = 0; pi < FX_MAX_GAME_PARTS; pi++) {
+            uint8_t phys = m->games[gi].parts[pi];
+            if (phys == 0xFFu) continue;
+            if (fx_store_free_block(phys, "ABFXGAME", read_fn, prog_fn, erase_fn) == 0) {
+                freed++;
+            }
+        }
+        break;
+    }
+    fx_store_scan(m, read_fn);
+    return freed;
+}
+
+/* Read arbitrary byte range from a standalone ABFXGAME payload (card + prog + optional FX data) */
+static uint32_t fx_game_read(const FxStandaloneGame *g, FxFlashReadFn read_fn,
+                             uint32_t offset, uint8_t *dst, uint32_t len) {
+    uint32_t total = 1024u + (uint32_t)g->prog_bytes + g->data_bytes;
+    if (offset >= total) return 0;
+    if (offset + len > total) len = total - offset;
+    uint32_t done = 0;
+    while (done < len) {
+        uint32_t pos = offset + done;
+        uint32_t pi = pos / FX_STORE_CHUNK_MAX;
+        uint32_t po = pos % FX_STORE_CHUNK_MAX;
+        if (pi >= FX_MAX_GAME_PARTS || g->parts[pi] == 0xFFu) break;
+        uint32_t take = FX_STORE_CHUNK_MAX - po;
+        if (take > len - done) take = len - done;
+        uint32_t phys_addr = ((uint32_t)g->parts[pi] << 16) + 512u + po;
+        read_fn(phys_addr, dst + done, take);
+        done += take;
+    }
+    return done;
+}
+
+/* Write one 64 KB part of a standalone ABFXGAME into a free/reclaimable FTL block */
+static int fx_store_write_game_part(FxStoreMap *m,
+                                    FxFlashReadFn read_fn, FxFlashProgFn prog_fn,
+                                    FxFlashErase64kFn erase_fn,
+                                    const FxGamePartHeader *hdr_in,
+                                    const uint8_t *payload,
+                                    uint16_t *out_phys_block) {
+    if (hdr_in->game_id == 0 || hdr_in->part_cnt == 0 || hdr_in->part_cnt > FX_MAX_GAME_PARTS ||
+        hdr_in->part_idx >= hdr_in->part_cnt || hdr_in->payload_len == 0 ||
+        hdr_in->payload_len > FX_STORE_CHUNK_MAX) {
+        return -1;
+    }
+    if (fx_crc32(payload, hdr_in->payload_len) != hdr_in->crc32) return -2;
+
+    uint16_t phys = 0xFFFFu;
+    int needs_erase = 0;
+    if (m->free_blocks > FX_STORE_RESERVE_FREE) {
+        phys = m->free_list[--m->free_blocks];
+    } else if (m->reclaimable_blocks > 0) {
+        phys = m->reclaim_list[--m->reclaimable_blocks];
+        needs_erase = 1;
+    } else {
+        return -3;
+    }
+
+    uint32_t base = (uint32_t)phys << 16;
+    uint8_t page0[256];
+    uint8_t stat[256];
+    read_fn(base, page0, 256u);
+    read_fn(base + 0xFF00u, stat, 256u);
+    if (fx_le32(page0 + 0) != FX_STORE_MAGIC_FTL || fx_le32(page0 + 16) != FX_STORE_VALID_FTL) {
+        return -4;
+    }
+
+    if (needs_erase) {
+        if (erase_fn(base) != 0) return -5;
+        if (prog_fn(base, page0, 256u) != 0) return -6;
+        memset(stat, 0xFF, sizeof(stat));
+    } else {
+        for (int pg = 1; pg <= 254; pg++) {
+            if (stat[pg] != 0xFFu) return -6;
+        }
+    }
+
+    uint8_t page_buf[256];
+    uint8_t verify_buf[256];
+    memset(page_buf, 0xFF, sizeof(page_buf));
+    FxGamePartHeader gh = *hdr_in;
+    memcpy(gh.magic, "ABFXGAME", 8);
+    memcpy(page_buf, &gh, sizeof(gh));
+
+    if (prog_fn(base + 256u, page_buf, 256u) != 0) return -7;
+    read_fn(base + 256u, verify_buf, 256u);
+    if (memcmp(page_buf, verify_buf, 256u) != 0) return -8;
+
+    uint32_t written = 0;
+    for (uint32_t pg = 2u; pg <= 254u && written < gh.payload_len; pg++) {
+        uint32_t take = gh.payload_len - written;
+        if (take > 256u) take = 256u;
+        memset(page_buf, 0xFF, sizeof(page_buf));
+        memcpy(page_buf, payload + written, take);
+        if (prog_fn(base + pg * 256u, page_buf, 256u) != 0) return -9;
+        read_fn(base + pg * 256u, verify_buf, 256u);
+        if (memcmp(page_buf, verify_buf, 256u) != 0) return -10;
+        written += take;
+    }
+
+    uint8_t new_stat[256];
+    memcpy(new_stat, stat, 256u);
+    for (int pg = 1; pg <= 254; pg++) new_stat[pg] = FX_STORE_TAG;
+    if (prog_fn(base + 0xFF00u, new_stat, 256u) != 0) return -11;
+    read_fn(base + 0xFF00u, verify_buf, 256u);
+    if (memcmp(new_stat, verify_buf, 256u) != 0) return -12;
+
+    if (out_phys_block) *out_phys_block = phys;
     return 0;
 }

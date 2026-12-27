@@ -2,6 +2,7 @@
 #include "xtron_cf2.h"
 #include "fat_ro.h"
 #include "fx_store.h"
+#include "fx_cats.h"
 #include "usb_cdc.h"
 #include "arduboy_rt.h"
 #include "avr_interp.h"
@@ -561,6 +562,7 @@ static FXGameEntry     g_fx_games[400];
 static FXCategoryEntry g_fx_cats[32];
 static uint32_t        g_fx_game_count = 0;
 static uint32_t        g_fx_cat_count  = 0;
+static uint8_t         g_standalone_mode = 0; /* 1 = ABFXGAME standalone mode, 0 = ABFXCART */
 static uint8_t         g_game_flash[32768] __attribute__((aligned(4)));
 
 /* Shared 128 KB SRAM pool: used as AVR->ARM JIT code cache during gameplay,
@@ -576,6 +578,15 @@ static void avr_jit_run_wrapper(ArduboyCPU *c, uint32_t max_cycles) {
 
 static uint32_t fx_live_read_cb(void *ctx, uint32_t addr, uint8_t *dst, uint32_t len) {
     return fx_store_read((const FxStoreMap *)ctx, ext_flash_read_raw, addr, dst, len);
+}
+
+static uint32_t fx_standalone_read_cb(void *ctx, uint32_t addr, uint8_t *dst, uint32_t len) {
+    const FxStandaloneGame *sg = (const FxStandaloneGame *)ctx;
+    if (!sg || sg->data_bytes == 0) return 0;
+    uint32_t rel = (addr >= sg->fx_orig_base) ? (addr - sg->fx_orig_base) : addr;
+    if (rel >= sg->data_bytes) return 0;
+    uint32_t data_off = 1024u + (uint32_t)sg->prog_bytes + rel;
+    return fx_game_read(sg, ext_flash_read_raw, data_off, dst, len);
 }
 
 static const uint8_t FONT_5X7[][5] = {
@@ -990,6 +1001,56 @@ static uint32_t fx_scan_store_catalog(const FxStoreMap *m,
     return gcount;
 }
 
+/* Rebuild launcher catalog: prefers standalone ABFXGAME entries if installed, else ABFXCART */
+static void fx_rebuild_catalog() {
+    if (g_fx_map.game_count > 0) {
+        g_standalone_mode = 1;
+        uint32_t gcount = 0;
+        uint32_t ccount = 0;
+        for (uint32_t ci = 0; ci < FX_BUILTIN_CAT_COUNT && ccount < 32u; ci++) {
+            uint8_t cat_id = FX_BUILTIN_CATS[ci].category;
+            uint32_t first = gcount;
+            for (uint16_t gi = 0; gi < g_fx_map.game_count && gcount < 400u; gi++) {
+                const FxStandaloneGame *sg = &g_fx_map.games[gi];
+                if (sg->parts_found < sg->part_cnt) continue;
+                uint8_t gcat = (sg->category >= 1u && sg->category <= FX_BUILTIN_CAT_COUNT) ? sg->category : 1u;
+                if (gcat != cat_id) continue;
+                FXGameEntry *ge = &g_fx_games[gcount++];
+                ge->header_page = gi; /* Index into g_fx_map.games[] */
+                ge->prog_page   = sg->orig_prog_page ? sg->orig_prog_page : (uint16_t)(sg->game_id & 0xFFFFu);
+                ge->data_page   = 0xFFFFu;
+                ge->prog_bytes  = sg->prog_bytes;
+                ge->category    = gcat;
+                int k = 0;
+                while (sg->title[k] && k < (int)sizeof(ge->title) - 1) { ge->title[k] = sg->title[k]; k++; }
+                ge->title[k] = '\0';
+            }
+            if (gcount > first) {
+                FXCategoryEntry *ce = &g_fx_cats[ccount++];
+                ce->header_page    = (uint16_t)ci; /* Index into FX_BUILTIN_CATS[] */
+                ce->first_game_idx = (uint16_t)first;
+                ce->game_count     = (uint16_t)(gcount - first);
+                ce->category       = cat_id;
+                int k = 0;
+                while (FX_BUILTIN_CATS[ci].title[k] && k < (int)sizeof(ce->title) - 1) {
+                    ce->title[k] = FX_BUILTIN_CATS[ci].title[k];
+                    k++;
+                }
+                ce->title[k] = '\0';
+            }
+        }
+        g_fx_game_count = gcount;
+        g_fx_cat_count  = ccount;
+    } else if (g_fx_map.fx_blocks > 0) {
+        g_standalone_mode = 0;
+        g_fx_game_count = fx_scan_store_catalog(&g_fx_map, g_fx_games, 400, g_fx_cats, 32, &g_fx_cat_count);
+    } else {
+        g_standalone_mode = 0;
+        g_fx_game_count = 0;
+        g_fx_cat_count  = 0;
+    }
+}
+
 static int usb_read_exact(UsbCdcData &cdc, uint8_t *dst, uint32_t len, uint32_t timeout_ms) {
     uint32_t got = 0;
     uint32_t t0 = HAL_GetTick();
@@ -1036,8 +1097,8 @@ static void run_flash_inspector(int pad_x, int pad_y) {
     uint8_t id[3] = {0, 0, 0};
     ext_flash_read_jedec(id);
     fx_store_scan(&fx_map, ext_flash_read_raw);
-    uint32_t n_games = (fx_map.fx_blocks > 0) ? fx_scan_store_catalog(&fx_map, fx_games, 400, g_fx_cats, 32, &g_fx_cat_count) : 0u;
-    g_fx_game_count = n_games;
+    fx_rebuild_catalog();
+    uint32_t n_games = g_fx_game_count;
 
     uint32_t scroll = 0;
     uint32_t last_chunk = 0;
@@ -1127,17 +1188,109 @@ static void run_flash_inspector(int pad_x, int pad_y) {
             }
         } else if (cmd == 'V') {
             fx_store_scan(&fx_map, ext_flash_read_raw);
-            n_games = (fx_map.fx_blocks > 0) ? fx_scan_store_catalog(&fx_map, fx_games, 400, g_fx_cats, 32, &g_fx_cat_count) : 0u;
-            g_fx_game_count = n_games;
+            fx_rebuild_catalog();
+            n_games = g_fx_game_count;
+            uint16_t used_ab = (uint16_t)(fx_map.fx_blocks + fx_map.game_blocks);
             uint8_t resp[6] = {
                 'O', 'K',
-                (uint8_t)(fx_map.fx_blocks & 0xFFu), (uint8_t)(fx_map.fx_blocks >> 8),
+                (uint8_t)(used_ab & 0xFFu), (uint8_t)(used_ab >> 8),
                 (uint8_t)(n_games & 0xFFu), (uint8_t)(n_games >> 8)
             };
             cdc_data.write_bytes(resp, 6);
             status_str = "VERIFIED!";
             total_chunks = 0;
             ui_dirty = 1;
+        } else if (cmd == 'C') {
+            /* Safely reclaim all legacy ABFXCART blocks (preserves Xtron + ABFXSAVE + ABFXGAME) */
+            status_str = "CLEARING CART";
+            uint32_t freed = fx_store_clear_cart(&fx_map, ext_flash_read_raw,
+                                                 ext_flash_prog_page, ext_flash_erase_64k);
+            fx_rebuild_catalog();
+            n_games = g_fx_game_count;
+            uint8_t resp[4] = { 'O', 'K', (uint8_t)(freed & 0xFFu), (uint8_t)(freed >> 8) };
+            cdc_data.write_bytes(resp, 4);
+            status_str = "CART CLEARED";
+            ui_dirty = 1;
+        } else if (cmd == 'L') {
+            /* List installed standalone ABFXGAME entries */
+            fx_store_scan(&fx_map, ext_flash_read_raw);
+            uint16_t cnt = fx_map.game_count;
+            uint8_t hdr[4] = { 'O', 'K', (uint8_t)(cnt & 0xFFu), (uint8_t)(cnt >> 8) };
+            cdc_data.write_bytes(hdr, 4);
+            for (uint16_t gi = 0; gi < cnt; gi++) {
+                const FxStandaloneGame *sg = &fx_map.games[gi];
+                uint8_t rec[32];
+                memset(rec, 0, sizeof(rec));
+                rec[0] = (uint8_t)(sg->game_id & 0xFFu);
+                rec[1] = (uint8_t)((sg->game_id >> 8) & 0xFFu);
+                rec[2] = (uint8_t)((sg->game_id >> 16) & 0xFFu);
+                rec[3] = (uint8_t)((sg->game_id >> 24) & 0xFFu);
+                rec[4] = sg->category;
+                rec[5] = sg->part_cnt;
+                rec[6] = (uint8_t)(sg->prog_bytes & 0xFFu);
+                rec[7] = (uint8_t)(sg->prog_bytes >> 8);
+                memcpy(rec + 8, sg->title, 24);
+                cdc_data.write_bytes(rec, 32);
+            }
+            status_str = "LIST SENT";
+            ui_dirty = 1;
+        } else if (cmd == 'D') {
+            /* Delete one standalone ABFXGAME by 32-bit game_id */
+            uint8_t idb[4];
+            if (usb_read_exact(cdc_data, idb, 4, 3000u) == 0) {
+                uint32_t gid = fx_le32(idb);
+                uint32_t freed = fx_store_delete_game(&fx_map, gid, ext_flash_read_raw,
+                                                      ext_flash_prog_page, ext_flash_erase_64k);
+                fx_rebuild_catalog();
+                n_games = g_fx_game_count;
+                uint8_t resp[4] = { 'O', 'K', (uint8_t)(freed & 0xFFu), (uint8_t)(freed >> 8) };
+                cdc_data.write_bytes(resp, 4);
+                status_str = "DELETED";
+                ui_dirty = 1;
+            }
+        } else if (cmd == 'G') {
+            /* Write one 64 KB part of a standalone ABFXGAME */
+            FxGamePartHeader gh;
+            if (usb_read_exact(cdc_data, (uint8_t *)&gh, sizeof(gh), 3000u) == 0) {
+                total_chunks = gh.part_cnt;
+                last_chunk   = (uint32_t)gh.part_idx + 1u;
+                uint8_t ack = 'A';
+                cdc_data.write_bytes(&ack, 1);
+                int rx_ok = (gh.payload_len <= FX_STORE_CHUNK_MAX) ? 1 : 0;
+                uint32_t got = 0;
+                while (rx_ok && got < gh.payload_len) {
+                    uint32_t sub = gh.payload_len - got;
+                    if (sub > 2048u) sub = 2048u;
+                    if (usb_read_exact(cdc_data, upload_buf + got, sub, 5000u) != 0) {
+                        rx_ok = 0;
+                        break;
+                    }
+                    got += sub;
+                    cdc_data.write_bytes(&ack, 1);
+                }
+                if (rx_ok) {
+                    uint16_t phys = 0xFFFFu;
+                    int rc = fx_store_write_game_part(&fx_map, ext_flash_read_raw, ext_flash_prog_page,
+                                                      ext_flash_erase_64k, &gh, upload_buf, &phys);
+                    if (rc == 0) {
+                        uint8_t resp[4] = { 'O', 'K', (uint8_t)(phys & 0xFFu), (uint8_t)(phys >> 8) };
+                        cdc_data.write_bytes(resp, 4);
+                        status_str = "INSTALLED";
+                        last_err = 0;
+                    } else {
+                        uint8_t resp[4] = { 'E', 'R', (uint8_t)((-rc) & 0xFFu), 0 };
+                        cdc_data.write_bytes(resp, 4);
+                        status_str = "WRITE ERR";
+                        last_err = -rc;
+                    }
+                } else {
+                    uint8_t resp[4] = { 'E', 'R', 99u, 0 };
+                    cdc_data.write_bytes(resp, 4);
+                    status_str = "USB TIMEOUT";
+                    last_err = 99;
+                }
+                ui_dirty = 1;
+            }
         }
 
         if (ui_dirty) {
@@ -1360,9 +1513,7 @@ static int run_settings_menu(int pad_x, int pad_y, int in_game) {
                 lcd_fill_rect(0, 0, DISP_W, DISP_H, 0x0000u);
                 run_flash_inspector(pad_x, pad_y);
                 fx_store_scan(&g_fx_map, ext_flash_read_raw);
-                g_fx_game_count = (g_fx_map.fx_blocks > 0)
-                    ? fx_scan_store_catalog(&g_fx_map, g_fx_games, 400, g_fx_cats, 32, &g_fx_cat_count)
-                    : 0u;
+                fx_rebuild_catalog();
                 lcd_fill_rect(0, 0, DISP_W, DISP_H, 0x0000u);
                 for (int i = 0; i < DISP_W * 16; i++) strip[i] = 0x0000u;
                 settings_draw_str(strip, 16, (DISP_W - tlen * 6) / 2, 4, title, 0x351Fu);
@@ -1455,13 +1606,8 @@ static void lcd_blit_bezel_strip(int x, int y, int w, int h, const uint16_t *buf
     spi1_wait_done(); gpio_write(PIN_CS, 1);
 }
 
-/* Blit a 1024-byte 128x64 SSD1306 title-card bitmap directly from 16MB external SPI flash */
-static void lcd_blit_fx_card(uint16_t header_page, int pad_x, int pad_y) {
-    uint8_t card[1024];
-    uint32_t addr = ((uint32_t)header_page + 1u) * 256u;
-    if (fx_store_read(&g_fx_map, ext_flash_read_raw, addr, card, 1024u) != 1024u) {
-        memset(card, 0, sizeof(card));
-    }
+/* Blit a 1024-byte 128x64 SSD1306 title-card bitmap (from built-in cats, ABFXGAME, or ABFXCART) */
+static void lcd_blit_card_1bit(const uint8_t card[1024], int pad_x, int pad_y) {
     if (g_scale_full) {
         lcd_blit_1bit_160x80(card, 0u, 0u);
         return;
@@ -1476,6 +1622,27 @@ static void lcd_blit_fx_card(uint16_t header_page, int pad_x, int pad_y) {
         }
     }
     lcd_blit_menu(pad_x, pad_y);
+}
+
+static void lcd_blit_fx_card(uint16_t header_page, int is_cat, int pad_x, int pad_y) {
+    uint8_t card[1024];
+    if (g_standalone_mode) {
+        if (is_cat && header_page < FX_BUILTIN_CAT_COUNT) {
+            lcd_blit_card_1bit(FX_BUILTIN_CATS[header_page].bitmap, pad_x, pad_y);
+            return;
+        } else if (!is_cat && header_page < g_fx_map.game_count) {
+            if (fx_game_read(&g_fx_map.games[header_page], ext_flash_read_raw, 0u, card, 1024u) != 1024u) {
+                memset(card, 0, sizeof(card));
+            }
+            lcd_blit_card_1bit(card, pad_x, pad_y);
+            return;
+        }
+    }
+    uint32_t addr = ((uint32_t)header_page + 1u) * 256u;
+    if (fx_store_read(&g_fx_map, ext_flash_read_raw, addr, card, 1024u) != 1024u) {
+        memset(card, 0, sizeof(card));
+    }
+    lcd_blit_card_1bit(card, pad_x, pad_y);
 }
 
 static void lcd_draw_fx_launcher_bezels(uint32_t cat_idx, int32_t item_idx) {
@@ -1567,11 +1734,48 @@ static uint32_t run_launcher_menu(int pad_x, int pad_y, uint32_t initial_sel) {
             continue;
         }
 
-        /* Left touch button '<' jumps back to the category cover card */
+        /* Left touch button '<': short tap -> category cover; long press (~700ms) -> delete standalone game */
         if (gpio_read(PIN_MENU2) == 0 && cur_item >= 0) {
-            cur_item = -1;
+            uint32_t t0 = HAL_GetTick();
+            int long_held = 0;
+            while (gpio_read(PIN_MENU2) == 0) {
+                if (g_standalone_mode && (HAL_GetTick() - t0 >= 700u)) { long_held = 1; break; }
+                HAL_Delay(15);
+            }
+            if (long_held) {
+                const FXCategoryEntry *cat = &g_fx_cats[cur_cat];
+                uint32_t gidx = (uint32_t)cat->first_game_idx + (uint32_t)cur_item;
+                if (gidx < g_fx_game_count) {
+                    const FxStandaloneGame *sg = &g_fx_map.games[g_fx_games[gidx].header_page];
+                    lcd_fill_rect(0, 0, DISP_W, DISP_H, 0x0000u);
+                    memset(menu_fb, 0, sizeof(menu_fb));
+                    menu_draw_text(10, 6,  "DELETE GAME?", 0xF800u);
+                    menu_draw_text(4,  24, sg->title, 0xFFFFu);
+                    menu_draw_text(10, 46, "A-YES   B-NO", 0x07E0u);
+                    lcd_blit_menu(pad_x, pad_y);
+                    while (gpio_read(PIN_MENU2) == 0) { HAL_Delay(15); }
+                    uint8_t p2 = read_buttons_raw();
+                    while (1) {
+                        HAL_Delay(20);
+                        uint8_t c2 = read_buttons_raw();
+                        uint8_t pr = (uint8_t)(c2 & ~p2);
+                        p2 = c2;
+                        if (pr & AB_BTN_A) {
+                            fx_store_delete_game(&g_fx_map, sg->game_id, ext_flash_read_raw,
+                                                 ext_flash_prog_page, ext_flash_erase_64k);
+                            fx_rebuild_catalog();
+                            if (cur_cat >= g_fx_cat_count) cur_cat = 0;
+                            cur_item = -1;
+                            break;
+                        }
+                        if ((pr & AB_BTN_B) || gpio_read(PIN_MENU) == 0) break;
+                    }
+                    lcd_fill_rect(0, 0, DISP_W, DISP_H, 0x0000u);
+                }
+            } else {
+                cur_item = -1;
+            }
             ui_dirty = 1;
-            while (gpio_read(PIN_MENU2) == 0) { HAL_Delay(15); }
             prev = read_buttons_raw();
             continue;
         }
@@ -1590,7 +1794,7 @@ static uint32_t run_launcher_menu(int pad_x, int pad_y, uint32_t initial_sel) {
                 ? cat->header_page
                 : g_fx_games[cat->first_game_idx + (uint32_t)cur_item].header_page;
 
-            lcd_blit_fx_card(hdr_page, pad_x, pad_y);
+            lcd_blit_fx_card(hdr_page, cur_item < 0, pad_x, pad_y);
             lcd_draw_fx_launcher_bezels(cur_cat, cur_item);
         }
 
@@ -1759,9 +1963,7 @@ int main() {
             if (saved.hud_on <= 1u)     g_hud_on     = saved.hud_on;
         }
     }
-    g_fx_game_count = (g_fx_map.fx_blocks > 0)
-        ? fx_scan_store_catalog(&g_fx_map, g_fx_games, 400, g_fx_cats, 32, &g_fx_cat_count)
-        : 0u;
+    fx_rebuild_catalog();
 
     uint32_t last_sel = 0xFFFFFFFFu; /* Start on first Category cover card at boot */
 
@@ -1773,10 +1975,16 @@ int main() {
 
         /* Load selected game's AVR flash (up to 32 KB) from 16MB external SPI flash into RAM */
         const FXGameEntry *ge = &g_fx_games[game_idx];
+        const FxStandaloneGame *sg = (g_standalone_mode && ge->header_page < g_fx_map.game_count)
+            ? &g_fx_map.games[ge->header_page] : NULL;
         uint32_t prog_sz = ge->prog_bytes;
         if (prog_sz > sizeof(g_game_flash)) prog_sz = sizeof(g_game_flash);
         memset(g_game_flash, 0xFF, sizeof(g_game_flash));
-        fx_store_read(&g_fx_map, ext_flash_read_raw, (uint32_t)ge->prog_page * 256u, g_game_flash, prog_sz);
+        if (sg) {
+            fx_game_read(sg, ext_flash_read_raw, 1024u, g_game_flash, prog_sz);
+        } else {
+            fx_store_read(&g_fx_map, ext_flash_read_raw, (uint32_t)ge->prog_page * 256u, g_game_flash, prog_sz);
+        }
 
         ArduboyGame dyn_game;
         dyn_game.name = ge->title;
@@ -1792,8 +2000,13 @@ int main() {
         arduboy_init(&cpu, game);
         fx_save_load_eeprom(&g_fx_map, ext_flash_read_raw, ge->prog_page, cpu.eeprom);
         memcpy(g_orig_eeprom, cpu.eeprom, sizeof(g_orig_eeprom));
-        cpu.fx_read_cb = fx_live_read_cb;
-        cpu.fx_read_ctx = &g_fx_map;
+        if (sg) {
+            cpu.fx_read_cb = fx_standalone_read_cb;
+            cpu.fx_read_ctx = (void *)sg;
+        } else {
+            cpu.fx_read_cb = fx_live_read_cb;
+            cpu.fx_read_ctx = &g_fx_map;
+        }
         memset(prev_fb, 0xFF, sizeof(prev_fb));
         /* Always clear launcher bezels to pure black before starting the game */
         lcd_fill_rect(0, 0, DISP_W, DISP_H, 0x0000u);
