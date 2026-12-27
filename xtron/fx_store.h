@@ -52,6 +52,8 @@ typedef struct {
     uint16_t chunk_to_phys[FX_STORE_MAX_CHUNKS]; /* 0xFFFF = missing */
     uint8_t  free_list[256];                     /* Physical block numbers of 100%-free blocks */
     uint8_t  reclaim_list[256];                  /* Physical block numbers with 0 live pages (only 0x00/0xFF) */
+    uint16_t save_phys;                          /* 0xFFFF = not allocated yet */
+    uint16_t save_next_page;                     /* Next free page (2..255) in save_phys */
 } FxStoreMap;
 
 static uint32_t fx_crc32(const uint8_t *data, uint32_t len) {
@@ -77,6 +79,8 @@ static inline uint16_t fx_le16(const uint8_t *p) {
 static void fx_store_scan(FxStoreMap *m, FxFlashReadFn read_fn) {
     memset(m, 0, sizeof(*m));
     for (uint32_t i = 0; i < FX_STORE_MAX_CHUNKS; i++) m->chunk_to_phys[i] = 0xFFFFu;
+    m->save_phys = 0xFFFFu;
+    m->save_next_page = 2u;
 
     uint8_t hdr[20];
     uint8_t stat[256];
@@ -119,12 +123,19 @@ static void fx_store_scan(FxStoreMap *m, FxFlashReadFn read_fn) {
 
         if (all_free) {
             m->free_list[m->free_blocks++] = (uint8_t)p;
-        } else if (all_fx_tag) {
+        } else if (stat[1] == FX_STORE_TAG) {
             read_fn(base + 256u, (uint8_t *)&ch, sizeof(ch));
-            if (memcmp(ch.magic, "ABFXCART", 8) == 0 && ch.chunk_idx < FX_STORE_MAX_CHUNKS) {
+            if (all_fx_tag && memcmp(ch.magic, "ABFXCART", 8) == 0 && ch.chunk_idx < FX_STORE_MAX_CHUNKS) {
                 m->chunk_to_phys[ch.chunk_idx] = (uint16_t)p;
                 m->fx_total_size = ch.total_size;
                 m->fx_blocks++;
+            } else if (memcmp(ch.magic, "ABFXSAVE", 8) == 0) {
+                m->save_phys = (uint16_t)p;
+                uint16_t np = 255u;
+                for (uint16_t pg = 2u; pg <= 254u; pg++) {
+                    if (stat[pg] == 0xFFu) { np = pg; break; }
+                }
+                m->save_next_page = np;
             } else {
                 m->xtron_blocks++;
             }
@@ -273,5 +284,287 @@ static int fx_store_write_chunk(
     m->fx_total_size = total_size;
     m->fx_blocks++;
     if (out_phys_block) *out_phys_block = phys;
+    return 0;
+}
+
+/* ============================================================================
+ * Persistent Settings & Per-Game 1 KB Arduboy EEPROM Save Store ("ABFXSAVE")
+ * Uses 1 dedicated 64 KB Ovobot-FTL-safe block (append-only pages 2..254).
+ * ============================================================================ */
+
+typedef struct {
+    char     magic[4];   /* "CFG1" */
+    uint8_t  sound_vol;
+    uint8_t  bl_level;
+    uint8_t  scale_full;
+    uint8_t  swap_ab;
+    uint8_t  hud_on;
+    uint8_t  reserved[3];
+    uint32_t crc32;      /* CRC32 of bytes [0..11] */
+} __attribute__((packed)) FxSavedSettings;
+
+typedef struct {
+    char     magic[4];   /* "EEP1" */
+    uint16_t prog_page;  /* Unique game identifier in FX cart */
+    uint16_t reserved;
+    uint32_t crc32;      /* CRC32 of the 1024-byte EEPROM payload in next 4 pages */
+} __attribute__((packed)) FxSavedEepromHdr;
+
+static int fx_save_ensure_block(FxStoreMap *m, FxFlashReadFn read_fn,
+                                FxFlashProgFn prog_fn, FxFlashErase64kFn erase_fn) {
+    if (m->save_phys != 0xFFFFu) return 0;
+
+    uint16_t phys = 0xFFFFu;
+    int needs_erase = 0;
+    if (m->free_blocks > FX_STORE_RESERVE_FREE) {
+        phys = m->free_list[--m->free_blocks];
+    } else if (m->reclaimable_blocks > 0) {
+        phys = m->reclaim_list[--m->reclaimable_blocks];
+        needs_erase = 1;
+    } else if (m->free_blocks > 2u) {
+        phys = m->free_list[--m->free_blocks];
+    } else {
+        return -1;
+    }
+
+    uint32_t base = (uint32_t)phys << 16;
+    uint8_t page0[256];
+    uint8_t stat[256];
+    read_fn(base, page0, 256u);
+    read_fn(base + 0xFF00u, stat, 256u);
+
+    if (fx_le32(page0 + 0) != FX_STORE_MAGIC_FTL || fx_le32(page0 + 16) != FX_STORE_VALID_FTL) {
+        return -2;
+    }
+
+    if (needs_erase) {
+        if (erase_fn(base) != 0) return -3;
+        if (prog_fn(base, page0, 256u) != 0) return -4;
+        memset(stat, 0xFF, sizeof(stat));
+    }
+
+    uint8_t hdr[256];
+    memset(hdr, 0xFF, sizeof(hdr));
+    memcpy(hdr, "ABFXSAVE", 8);
+    if (prog_fn(base + 256u, hdr, 256u) != 0) return -5;
+
+    stat[1] = FX_STORE_TAG;
+    if (prog_fn(base + 0xFF00u, stat, 256u) != 0) return -6;
+
+    m->save_phys = phys;
+    m->save_next_page = 2u;
+    return 0;
+}
+
+static int fx_save_load_settings(const FxStoreMap *m, FxFlashReadFn read_fn, FxSavedSettings *out) {
+    if (m->save_phys == 0xFFFFu) return 0;
+    uint32_t base = (uint32_t)m->save_phys << 16;
+    uint8_t pg_buf[256];
+    int found = 0;
+
+    for (uint16_t pg = 2u; pg < m->save_next_page && pg <= 254u; ) {
+        read_fn(base + (uint32_t)pg * 256u, pg_buf, 256u);
+        if (memcmp(pg_buf, "CFG1", 4) == 0) {
+            FxSavedSettings s;
+            memcpy(&s, pg_buf, sizeof(s));
+            if (fx_crc32((const uint8_t *)&s, 12u) == s.crc32) {
+                *out = s;
+                found = 1;
+            }
+            pg += 1u;
+        } else if (memcmp(pg_buf, "EEP1", 4) == 0) {
+            pg += 5u;
+        } else {
+            pg += 1u;
+        }
+    }
+    return found;
+}
+
+static int fx_save_load_eeprom(const FxStoreMap *m, FxFlashReadFn read_fn,
+                               uint16_t prog_page, uint8_t eeprom_out[1024]) {
+    if (m->save_phys == 0xFFFFu) return 0;
+    uint32_t base = (uint32_t)m->save_phys << 16;
+    uint8_t pg_buf[256];
+    uint8_t tmp[1024];
+    int found = 0;
+
+    for (uint16_t pg = 2u; pg < m->save_next_page && pg <= 254u; ) {
+        read_fn(base + (uint32_t)pg * 256u, pg_buf, 256u);
+        if (memcmp(pg_buf, "EEP1", 4) == 0 && pg + 4u <= 254u) {
+            FxSavedEepromHdr h;
+            memcpy(&h, pg_buf, sizeof(h));
+            if (h.prog_page == prog_page) {
+                read_fn(base + (uint32_t)(pg + 1u) * 256u, tmp, 1024u);
+                if (fx_crc32(tmp, 1024u) == h.crc32) {
+                    memcpy(eeprom_out, tmp, 1024u);
+                    found = 1;
+                }
+            }
+            pg += 5u;
+        } else {
+            pg += 1u;
+        }
+    }
+    return found;
+}
+
+/* Compact the single 64 KB ABFXSAVE block (keeps latest CFG1 + latest EEP1 per game) */
+static int fx_save_compact(FxStoreMap *m, FxFlashReadFn read_fn,
+                           FxFlashProgFn prog_fn, FxFlashErase64kFn erase_fn,
+                           uint8_t *scratch_64k) {
+    if (m->save_phys == 0xFFFFu || !scratch_64k) return -1;
+    uint32_t base = (uint32_t)m->save_phys << 16;
+
+    uint8_t page0[256];
+    read_fn(base, page0, 256u);
+    if (fx_le32(page0 + 0) != FX_STORE_MAGIC_FTL || fx_le32(page0 + 16) != FX_STORE_VALID_FTL) {
+        return -2;
+    }
+
+    /* Collect latest CFG1 and latest EEP1 per distinct prog_page into scratch_64k (pages 2..254) */
+    FxSavedSettings last_cfg;
+    int has_cfg = 0;
+    uint16_t seen_games[45];
+    uint32_t seen_off[45];
+    uint32_t num_games = 0;
+    uint32_t out_off = 0;
+    uint8_t pg_buf[256];
+
+    for (uint16_t pg = 2u; pg < m->save_next_page && pg <= 254u; ) {
+        read_fn(base + (uint32_t)pg * 256u, pg_buf, 256u);
+        if (memcmp(pg_buf, "CFG1", 4) == 0) {
+            FxSavedSettings s;
+            memcpy(&s, pg_buf, sizeof(s));
+            if (fx_crc32((const uint8_t *)&s, 12u) == s.crc32) {
+                last_cfg = s;
+                has_cfg = 1;
+            }
+            pg += 1u;
+        } else if (memcmp(pg_buf, "EEP1", 4) == 0 && pg + 4u <= 254u) {
+            FxSavedEepromHdr h;
+            memcpy(&h, pg_buf, sizeof(h));
+            uint8_t tmp[1024];
+            read_fn(base + (uint32_t)(pg + 1u) * 256u, tmp, 1024u);
+            if (fx_crc32(tmp, 1024u) == h.crc32) {
+                uint32_t slot = num_games;
+                for (uint32_t i = 0; i < num_games; i++) {
+                    if (seen_games[i] == h.prog_page) { slot = i; break; }
+                }
+                if (slot == num_games && num_games < 45u && out_off + 1280u <= 60000u) {
+                    seen_games[num_games] = h.prog_page;
+                    seen_off[num_games] = out_off;
+                    num_games++;
+                    out_off += 1280u;
+                }
+                if (slot < num_games) {
+                    memcpy(scratch_64k + seen_off[slot], pg_buf, 256u);
+                    memcpy(scratch_64k + seen_off[slot] + 256u, tmp, 1024u);
+                }
+            }
+            pg += 5u;
+        } else {
+            pg += 1u;
+        }
+    }
+
+    if (erase_fn(base) != 0) return -3;
+    if (prog_fn(base, page0, 256u) != 0) return -4;
+
+    uint8_t hdr[256];
+    memset(hdr, 0xFF, sizeof(hdr));
+    memcpy(hdr, "ABFXSAVE", 8);
+    if (prog_fn(base + 256u, hdr, 256u) != 0) return -5;
+
+    uint8_t stat[256];
+    memset(stat, 0xFF, sizeof(stat));
+    stat[1] = FX_STORE_TAG;
+    uint16_t np = 2u;
+
+    if (has_cfg) {
+        memset(pg_buf, 0xFF, sizeof(pg_buf));
+        memcpy(pg_buf, &last_cfg, sizeof(last_cfg));
+        if (prog_fn(base + (uint32_t)np * 256u, pg_buf, 256u) == 0) {
+            stat[np++] = FX_STORE_TAG;
+        }
+    }
+    for (uint32_t i = 0; i < num_games && np + 4u <= 254u; i++) {
+        for (uint32_t k = 0; k < 5u; k++) {
+            if (prog_fn(base + (uint32_t)(np + k) * 256u, scratch_64k + seen_off[i] + k * 256u, 256u) != 0) {
+                return -6;
+            }
+            stat[np + k] = FX_STORE_TAG;
+        }
+        np += 5u;
+    }
+
+    if (prog_fn(base + 0xFF00u, stat, 256u) != 0) return -7;
+    m->save_next_page = np;
+    return 0;
+}
+
+static int fx_save_write_settings(FxStoreMap *m, FxFlashReadFn read_fn,
+                                  FxFlashProgFn prog_fn, FxFlashErase64kFn erase_fn,
+                                  const FxSavedSettings *cfg_in, uint8_t *scratch_64k) {
+    if (fx_save_ensure_block(m, read_fn, prog_fn, erase_fn) != 0) return -1;
+    if (m->save_next_page > 254u) {
+        if (!scratch_64k || fx_save_compact(m, read_fn, prog_fn, erase_fn, scratch_64k) != 0) return -2;
+        if (m->save_next_page > 254u) return -3;
+    }
+
+    FxSavedSettings s = *cfg_in;
+    memcpy(s.magic, "CFG1", 4);
+    memset(s.reserved, 0, sizeof(s.reserved));
+    s.crc32 = fx_crc32((const uint8_t *)&s, 12u);
+
+    uint32_t base = (uint32_t)m->save_phys << 16;
+    uint16_t pg = m->save_next_page;
+    uint8_t pg_buf[256];
+    memset(pg_buf, 0xFF, sizeof(pg_buf));
+    memcpy(pg_buf, &s, sizeof(s));
+    if (prog_fn(base + (uint32_t)pg * 256u, pg_buf, 256u) != 0) return -4;
+
+    uint8_t stat[256];
+    read_fn(base + 0xFF00u, stat, 256u);
+    stat[pg] = FX_STORE_TAG;
+    if (prog_fn(base + 0xFF00u, stat, 256u) != 0) return -5;
+
+    m->save_next_page = (uint16_t)(pg + 1u);
+    return 0;
+}
+
+static int fx_save_write_eeprom(FxStoreMap *m, FxFlashReadFn read_fn,
+                                FxFlashProgFn prog_fn, FxFlashErase64kFn erase_fn,
+                                uint16_t prog_page, const uint8_t eeprom[1024],
+                                uint8_t *scratch_64k) {
+    if (fx_save_ensure_block(m, read_fn, prog_fn, erase_fn) != 0) return -1;
+    if (m->save_next_page + 4u > 254u) {
+        if (!scratch_64k || fx_save_compact(m, read_fn, prog_fn, erase_fn, scratch_64k) != 0) return -2;
+        if (m->save_next_page + 4u > 254u) return -3;
+    }
+
+    FxSavedEepromHdr h;
+    memcpy(h.magic, "EEP1", 4);
+    h.prog_page = prog_page;
+    h.reserved = 0;
+    h.crc32 = fx_crc32(eeprom, 1024u);
+
+    uint32_t base = (uint32_t)m->save_phys << 16;
+    uint16_t pg = m->save_next_page;
+    uint8_t pg_buf[256];
+    memset(pg_buf, 0xFF, sizeof(pg_buf));
+    memcpy(pg_buf, &h, sizeof(h));
+    if (prog_fn(base + (uint32_t)pg * 256u, pg_buf, 256u) != 0) return -4;
+
+    for (uint32_t k = 0; k < 4u; k++) {
+        if (prog_fn(base + (uint32_t)(pg + 1u + k) * 256u, eeprom + k * 256u, 256u) != 0) return -5;
+    }
+
+    uint8_t stat[256];
+    read_fn(base + 0xFF00u, stat, 256u);
+    for (uint32_t k = 0; k < 5u; k++) stat[pg + k] = FX_STORE_TAG;
+    if (prog_fn(base + 0xFF00u, stat, 256u) != 0) return -6;
+
+    m->save_next_page = (uint16_t)(pg + 5u);
     return 0;
 }

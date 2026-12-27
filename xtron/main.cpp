@@ -94,6 +94,7 @@ static uint32_t PIN_RIGHT = PC_8;
 static uint32_t PIN_A     = PC_0;
 static uint32_t PIN_B     = PC_1;
 static uint32_t PIN_MENU  = PA_4;
+static uint32_t PIN_MENU2 = PB_13; /* Left touch button '<' (CFG_PIN_BTN_MENU2 = 74) */
 static uint32_t PIN_LEDR     = PB_0;
 static uint32_t PIN_LEDB     = PB_1;
 static uint32_t PIN_AUDIO    = PA_8;  /* TIM1_CH1 (AF1) */
@@ -551,6 +552,7 @@ static void lcd_init() {
 
 static ArduboyCPU cpu;
 static uint8_t prev_fb[1024];
+static uint8_t g_orig_eeprom[1024]; /* Snapshot at game start to save only dirty EEPROMs */
 static uint16_t menu_fb[128 * 64]; /* Column-major: menu_fb[x * 64 + y] */
 
 /* Global 381-game FX cart state loaded from W25Q128 16MB external SPI flash */
@@ -1236,25 +1238,32 @@ static void settings_blit_strip(int y, int h, const uint16_t *strip) {
     gpio_write(PIN_CS, 1);
 }
 
-static void run_settings_menu(int pad_x, int pad_y) {
+/* Returns 1 if user chose EXIT GAME (in_game == 1), 0 otherwise. */
+static int run_settings_menu(int pad_x, int pad_y, int in_game) {
     uint32_t sel = 0;
-    uint8_t prev = read_buttons_raw();
     int dirty = 1;
+    int cfg_changed = 0;
+    const uint32_t count = in_game ? 7u : 8u;
+
+    /* Wait for touch buttons to be released so a long-press entry doesn't immediately close */
+    while (gpio_read(PIN_MENU) == 0 || gpio_read(PIN_MENU2) == 0) { HAL_Delay(15); }
+    uint8_t prev = read_buttons_raw();
 
     lcd_fill_rect(0, 0, DISP_W, DISP_H, 0x0000u);
 
-    /* Draw header strip once (160x16) */
     uint16_t *strip = menu_fb; /* 16 KB holds up to 160x51 */
+    const char *title = in_game ? "PAUSED" : "SETTINGS";
+    int tlen = in_game ? 6 : 8;
     for (int i = 0; i < DISP_W * 16; i++) strip[i] = 0x0000u;
-    settings_draw_str(strip, 16, (DISP_W - 8 * 6) / 2, 4, "SETTINGS", 0x351Fu);
+    settings_draw_str(strip, 16, (DISP_W - tlen * 6) / 2, 4, title, 0x351Fu);
     for (int x = 8; x < DISP_W - 8; x++) strip[x * 16 + 14] = 0x2104u;
     settings_blit_strip(0, 16, strip);
 
+    int exit_game = 0;
     while (1) {
-        if (gpio_read(PIN_MENU) == 0) {
-            HAL_Delay(150);
-            lcd_fill_rect(0, 0, DISP_W, DISP_H, 0x0000u);
-            return;
+        if (gpio_read(PIN_MENU) == 0 || gpio_read(PIN_MENU2) == 0) {
+            while (gpio_read(PIN_MENU) == 0 || gpio_read(PIN_MENU2) == 0) { HAL_Delay(15); }
+            break;
         }
 
         if (dirty) {
@@ -1264,22 +1273,27 @@ static void run_settings_menu(int pad_x, int pad_y) {
                                 : (g_sound_vol == 2) ? "MED"
                                 :                      "HIGH";
             static const char *BL_VALS[5] = { "10", "25", "50", "75", "100" };
-            const char *names[8] = {
+            const char *names_game[7] = {
+                "RESUME", "VOLUME", "BRIGHT", "SCALE", "SWAP AB", "HUD", "EXIT GAME"
+            };
+            const char *vals_game[7] = {
+                "", vol_val, BL_VALS[g_bl_level], g_scale_full ? "FULL" : "1X",
+                g_swap_ab ? "ON" : "OFF", g_hud_on ? "ON" : "OFF", ""
+            };
+            const char *names_menu[8] = {
                 "VOLUME", "BRIGHT", "SCALE", "SWAP AB", "HUD", "USB UPLOAD", "SELF TEST", "BACK"
             };
-            const char *vals[8] = {
-                vol_val,
-                BL_VALS[g_bl_level],
-                g_scale_full ? "FULL" : "1X",
-                g_swap_ab ? "ON" : "OFF",
-                g_hud_on ? "ON" : "OFF",
-                ">",
-                ">",
-                ""
+            const char *vals_menu[8] = {
+                vol_val, BL_VALS[g_bl_level], g_scale_full ? "FULL" : "1X",
+                g_swap_ab ? "ON" : "OFF", g_hud_on ? "ON" : "OFF", ">", ">", ""
             };
+            const char **names = in_game ? names_game : names_menu;
+            const char **vals  = in_game ? vals_game  : vals_menu;
+            int row_step = in_game ? 15 : 13;
+            int row_y0   = in_game ? 20 : 19;
 
-            for (uint32_t i = 0; i < 8; i++) {
-                int y = 19 + (int)i * 13;
+            for (uint32_t i = 0; i < count; i++) {
+                int y = row_y0 + (int)i * row_step;
                 uint16_t bg = (i == sel) ? 0x10A4u : 0x0000u;
                 for (int x = 0; x < DISP_W; x++) {
                     uint16_t c = (x >= 4 && x < DISP_W - 4) ? bg : 0x0000u;
@@ -1306,8 +1320,9 @@ static void run_settings_menu(int pad_x, int pad_y) {
         uint8_t pressed = (uint8_t)(cur & ~prev);
         prev = cur;
 
-        if ((pressed & AB_BTN_UP) && sel > 0)   { sel--; dirty = 1; }
-        if ((pressed & AB_BTN_DOWN) && sel < 7) { sel++; dirty = 1; }
+        /* Wrap/cycle UP and DOWN seamlessly */
+        if (pressed & AB_BTN_UP)   { sel = (sel == 0) ? (count - 1u) : (sel - 1u); dirty = 1; }
+        if (pressed & AB_BTN_DOWN) { sel = (sel + 1u >= count) ? 0u : (sel + 1u);  dirty = 1; }
 
         int step_dir = 0;
         if (pressed & AB_BTN_RIGHT) step_dir = 1;
@@ -1315,25 +1330,32 @@ static void run_settings_menu(int pad_x, int pad_y) {
         else if (pressed & (AB_BTN_A | AB_BTN_B)) step_dir = 1;
 
         if (step_dir != 0) {
-            if (sel == 0) {
+            /* Map row index to setting action cleanly for both in-game and launcher menus */
+            int opt = in_game ? (int)sel - 1 : (int)sel;
+            if (in_game && sel == 0 && (pressed & (AB_BTN_A | AB_BTN_B))) {
+                break; /* RESUME */
+            } else if (in_game && sel == 6 && (pressed & (AB_BTN_A | AB_BTN_B))) {
+                exit_game = 1;
+                break; /* EXIT GAME */
+            } else if (opt == 0) {
                 g_sound_vol = (g_sound_vol + (step_dir > 0 ? 1 : 3)) & 3;
                 g_audio_last_hz = 0;
                 if (g_sound_vol > 0) { audio_set_tone(880u); HAL_Delay(50); audio_stop(); }
                 else { audio_stop(); }
-                dirty = 1;
-            } else if (sel == 1) {
+                cfg_changed = 1; dirty = 1;
+            } else if (opt == 1) {
                 backlight_set_level((g_bl_level + (step_dir > 0 ? 1 : 4)) % 5);
-                dirty = 1;
-            } else if (sel == 2) {
+                cfg_changed = 1; dirty = 1;
+            } else if (opt == 2) {
                 g_scale_full = !g_scale_full;
-                dirty = 1;
-            } else if (sel == 3) {
+                cfg_changed = 1; dirty = 1;
+            } else if (opt == 3) {
                 g_swap_ab = !g_swap_ab;
-                dirty = 1;
-            } else if (sel == 4) {
+                cfg_changed = 1; dirty = 1;
+            } else if (opt == 4) {
                 g_hud_on = !g_hud_on;
-                dirty = 1;
-            } else if ((pressed & (AB_BTN_A | AB_BTN_B)) && sel == 5) {
+                cfg_changed = 1; dirty = 1;
+            } else if (!in_game && (pressed & (AB_BTN_A | AB_BTN_B)) && opt == 5) {
                 HAL_Delay(150);
                 lcd_fill_rect(0, 0, DISP_W, DISP_H, 0x0000u);
                 run_flash_inspector(pad_x, pad_y);
@@ -1343,28 +1365,41 @@ static void run_settings_menu(int pad_x, int pad_y) {
                     : 0u;
                 lcd_fill_rect(0, 0, DISP_W, DISP_H, 0x0000u);
                 for (int i = 0; i < DISP_W * 16; i++) strip[i] = 0x0000u;
-                settings_draw_str(strip, 16, (DISP_W - 8 * 6) / 2, 4, "SETTINGS", 0x351Fu);
+                settings_draw_str(strip, 16, (DISP_W - tlen * 6) / 2, 4, title, 0x351Fu);
                 for (int x = 8; x < DISP_W - 8; x++) strip[x * 16 + 14] = 0x2104u;
                 settings_blit_strip(0, 16, strip);
                 dirty = 1;
-            } else if ((pressed & (AB_BTN_A | AB_BTN_B)) && sel == 6) {
+            } else if (!in_game && (pressed & (AB_BTN_A | AB_BTN_B)) && opt == 6) {
                 HAL_Delay(150);
                 lcd_fill_rect(0, 0, DISP_W, DISP_H, 0x0000u);
                 run_self_test(pad_x, pad_y);
                 lcd_fill_rect(0, 0, DISP_W, DISP_H, 0x0000u);
                 for (int i = 0; i < DISP_W * 16; i++) strip[i] = 0x0000u;
-                settings_draw_str(strip, 16, (DISP_W - 8 * 6) / 2, 4, "SETTINGS", 0x351Fu);
+                settings_draw_str(strip, 16, (DISP_W - tlen * 6) / 2, 4, title, 0x351Fu);
                 for (int x = 8; x < DISP_W - 8; x++) strip[x * 16 + 14] = 0x2104u;
                 settings_blit_strip(0, 16, strip);
                 dirty = 1;
-            } else if ((pressed & (AB_BTN_A | AB_BTN_B)) && sel == 7) {
+            } else if (!in_game && (pressed & (AB_BTN_A | AB_BTN_B)) && opt == 7) {
                 HAL_Delay(120);
-                lcd_fill_rect(0, 0, DISP_W, DISP_H, 0x0000u);
-                return;
+                break;
             }
             prev = read_buttons_raw();
         }
     }
+
+    if (cfg_changed) {
+        FxSavedSettings s;
+        s.sound_vol  = (uint8_t)g_sound_vol;
+        s.bl_level   = (uint8_t)g_bl_level;
+        s.scale_full = (uint8_t)g_scale_full;
+        s.swap_ab    = (uint8_t)g_swap_ab;
+        s.hud_on     = (uint8_t)g_hud_on;
+        fx_save_write_settings(&g_fx_map, ext_flash_read_raw, ext_flash_prog_page,
+                               ext_flash_erase_64k, &s, in_game ? NULL : g_pool.upload_buf);
+    }
+
+    lcd_fill_rect(0, 0, DISP_W, DISP_H, 0x0000u);
+    return exit_game;
 }
 
 static void draw_hex16_buf(uint16_t *buf, int buf_h, int x, int y, uint16_t v, uint16_t color) {
@@ -1514,7 +1549,7 @@ static uint32_t run_launcher_menu(int pad_x, int pad_y, uint32_t initial_sel) {
 
     while (1) {
         if (g_fx_game_count == 0 || g_fx_cat_count == 0) {
-            run_settings_menu(pad_x, pad_y);
+            run_settings_menu(pad_x, pad_y, 0);
             if (g_fx_game_count == 0 || g_fx_cat_count == 0) continue;
             cur_cat = 0;
             cur_item = 0;
@@ -1524,10 +1559,19 @@ static uint32_t run_launcher_menu(int pad_x, int pad_y, uint32_t initial_sel) {
 
         if (gpio_read(PIN_MENU) == 0) {
             HAL_Delay(150);
-            run_settings_menu(pad_x, pad_y);
+            run_settings_menu(pad_x, pad_y, 0);
             lcd_fill_rect(0, 0, DISP_W, DISP_H, 0x0000u);
             if (cur_cat >= g_fx_cat_count) { cur_cat = 0; cur_item = 0; }
             ui_dirty = 1;
+            prev = read_buttons_raw();
+            continue;
+        }
+
+        /* Left touch button '<' jumps back to the category cover card */
+        if (gpio_read(PIN_MENU2) == 0 && cur_item >= 0) {
+            cur_item = -1;
+            ui_dirty = 1;
+            while (gpio_read(PIN_MENU2) == 0) { HAL_Delay(15); }
             prev = read_buttons_raw();
             continue;
         }
@@ -1681,6 +1725,7 @@ int main() {
     PIN_A     = (uint32_t)cf2_get(cf2, CFG_PIN_BTN_A,     PC_0)  & CFG_PIN_NAME_MSK;
     PIN_B     = (uint32_t)cf2_get(cf2, CFG_PIN_BTN_B,     PC_1)  & CFG_PIN_NAME_MSK;
     PIN_MENU  = (uint32_t)cf2_get(cf2, CFG_PIN_BTN_MENU,  PA_4)  & CFG_PIN_NAME_MSK;
+    PIN_MENU2 = (uint32_t)cf2_get(cf2, 74,                PB_13) & CFG_PIN_NAME_MSK; /* CFG_PIN_BTN_MENU2 */
 
     gpio_init_out(PIN_LEDR, 0);
     gpio_init_out(PIN_LEDB, 0);
@@ -1692,6 +1737,7 @@ int main() {
     gpio_init_in_pullup(PIN_A);
     gpio_init_in_pullup(PIN_B);
     gpio_init_in_pullup(PIN_MENU);
+    gpio_init_in_pullup(PIN_MENU2);
 
     gpio_init_out(PIN_FLASH_CS, 1); /* Deselect external SPI flash before touching SPI1/LCD */
     batt_init();
@@ -1701,8 +1747,18 @@ int main() {
     int pad_x = (DISP_W > 128) ? ((DISP_W - 128) / 2) : 0;
     int pad_y = (DISP_H > 64)  ? ((DISP_H - 64) / 2)  : 0;
 
-    /* Scan 16MB external SPI flash for uploaded Arduboy FX 381-game cart (categories + games) */
+    /* Scan 16MB external SPI flash for uploaded Arduboy FX 381-game cart & saved settings */
     fx_store_scan(&g_fx_map, ext_flash_read_raw);
+    {
+        FxSavedSettings saved;
+        if (fx_save_load_settings(&g_fx_map, ext_flash_read_raw, &saved)) {
+            if (saved.sound_vol <= 3u)  g_sound_vol  = saved.sound_vol;
+            if (saved.bl_level <= 4u)   backlight_set_level(saved.bl_level);
+            if (saved.scale_full <= 1u) g_scale_full = saved.scale_full;
+            if (saved.swap_ab <= 1u)    g_swap_ab    = saved.swap_ab;
+            if (saved.hud_on <= 1u)     g_hud_on     = saved.hud_on;
+        }
+    }
     g_fx_game_count = (g_fx_map.fx_blocks > 0)
         ? fx_scan_store_catalog(&g_fx_map, g_fx_games, 400, g_fx_cats, 32, &g_fx_cat_count)
         : 0u;
@@ -1734,6 +1790,8 @@ int main() {
 
         avr_jit_init(&g_pool.jit);
         arduboy_init(&cpu, game);
+        fx_save_load_eeprom(&g_fx_map, ext_flash_read_raw, ge->prog_page, cpu.eeprom);
+        memcpy(g_orig_eeprom, cpu.eeprom, sizeof(g_orig_eeprom));
         cpu.fx_read_cb = fx_live_read_cb;
         cpu.fx_read_ctx = &g_fx_map;
         memset(prev_fb, 0xFF, sizeof(prev_fb));
@@ -1747,13 +1805,34 @@ int main() {
         uint32_t cpu_ms_acc = 0;
         uint32_t blt_ms_acc = 0;
         uint32_t t0_prev = 0;
+        uint32_t menu_hold_t0 = 0;
 
         while (1) {
-            if (gpio_read(PIN_MENU) == 0) {
-                lcd_dma_wait();
-                audio_stop();
-                HAL_Delay(150);
-                break;
+            /* Long-press (~600ms) either touch button ('<' or 'III') to open Pause/Settings menu */
+            if (gpio_read(PIN_MENU) == 0 || gpio_read(PIN_MENU2) == 0) {
+                uint32_t t = HAL_GetTick();
+                if (menu_hold_t0 == 0) menu_hold_t0 = t;
+                else if (t - menu_hold_t0 >= 600u) {
+                    menu_hold_t0 = 0;
+                    lcd_dma_wait();
+                    audio_stop();
+                    if (run_settings_menu(pad_x, pad_y, 1)) {
+                        /* Persist 1 KB EEPROM save to SPI flash only if modified by the game */
+                        if (memcmp(g_orig_eeprom, cpu.eeprom, sizeof(g_orig_eeprom)) != 0) {
+                            fx_save_write_eeprom(&g_fx_map, ext_flash_read_raw, ext_flash_prog_page,
+                                                 ext_flash_erase_64k, ge->prog_page, cpu.eeprom,
+                                                 g_pool.upload_buf);
+                        }
+                        break;
+                    }
+                    /* Resuming game: force clean redraw & reset frame pacer */
+                    memset(prev_fb, 0xFF, sizeof(prev_fb));
+                    next_frame_ms = HAL_GetTick();
+                    fps_t0 = next_frame_ms;
+                    fps_cnt = 0; cpu_ms_acc = 0; blt_ms_acc = 0;
+                }
+            } else {
+                menu_hold_t0 = 0;
             }
 
             /* Optional A/B swap (default ON: Xtron right A -> Arduboy right B, left B -> left A) */

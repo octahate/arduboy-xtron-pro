@@ -36,9 +36,9 @@ Native **Arduboy / Arduboy FX** emulator for the **Ovobot Xtron Pro** (STM32F412
 
 ## Controls
 
-- **Launcher:** `UP` / `DOWN` switch categories · `LEFT` / `RIGHT` browse games · `A` / `B` enter category or launch game · `MENU` opens Settings
-- **In-Game:** `D-Pad` + `A` / `B` (mapped to match physical Arduboy right/left buttons) · `MENU` returns to the launcher
-- **Settings Menu:** `UP` / `DOWN` select · `LEFT` / `RIGHT` or `A` / `B` adjust `VOLUME`, `BRIGHT`, `SCALE` (`1X` / `FULL`), `SWAP AB` (`ON` / `OFF`), `HUD` (`OFF` / `ON`), or open `USB UPLOAD` / `SELF TEST`
+- **Launcher:** `UP` / `DOWN` switch categories · `LEFT` / `RIGHT` browse games · `A` / `B` enter category or launch game · `<` return to category cover · `III` open Settings
+- **In-Game:** `D-Pad` + `A` / `B` (default swapped to match physical Arduboy layout) · **Long-press (`~0.6s`) `<` or `III`** opens the Pause / Settings menu (`RESUME`, `VOLUME`, `BRIGHT`, `SCALE`, `SWAP AB`, `HUD`, `EXIT GAME`); short taps are ignored to prevent accidental touches
+- **Settings Menu:** `UP` / `DOWN` cycle (wrap around) · `LEFT` / `RIGHT` or `A` / `B` adjust values · Settings and per-game 1 KB Arduboy EEPROM saves are automatically persisted to an unused SPI flash block (`ABFXSAVE`)
 
 ## Repository Layout
 
